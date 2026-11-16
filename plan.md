@@ -9,9 +9,9 @@ type name(...) {
 - Use `#pragma once` at the top of each header.
 - Follow project structure strictly.
 - Clean commit messages.
-- Create a PR for each merge, never merge directly.
 - Keep AI usage minimal.
-- Don't update this file.
+- Always work on a separate branch, not on main.
+- Create a PR, never merge directly.
 
 # Milestone 1
 
