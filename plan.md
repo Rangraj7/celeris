@@ -16,6 +16,9 @@ type name(...) {
 Project structure (subject to change):
 
 /build
+    scheduler
+    worker
+    client
 /src
     /scheduler
     /worker
