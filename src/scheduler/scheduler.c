@@ -173,7 +173,12 @@ void* handle_connection(void* arg) {
 
 void* handle_worker(void* arg) {
     worker_args_t* args = (worker_args_t*)arg;
-    (void)args;
+    char buf[256];
+    sprintf(buf, "SCHEDULER %d", args->worker.id);
+    if (send(args->conn_sock, buf, strlen(buf), 0) < 0) {
+        close(args->conn_sock);
+        error("scheduler: send error");
+    }
     return NULL;
 }
 
