@@ -13,4 +13,4 @@ Scheduler replies with: `SCHEDULER <ip> <port>`
 *All worker messages*: `WORKER <id> <action> <data>`
 
 *First client message*: `CLIENT USER <username>`
-*First worker message*: `WORKER SETUP` -> Scheduler returns `SCHEDULER <id>` which is the id of this worker
+*First worker message*: `WORKER SETUP <cores> <ram> <gpu>` -> Scheduler returns `SCHEDULER <id>` which is the id of this worker
