@@ -4,6 +4,8 @@
 #include "utils.h"
 #include "./udp.h"
 #include "./tcp.h"
+#include "./worker.h"
+#include "./worker_vector.h"
 
 int disc_port = 9999;
 int port;
@@ -11,9 +13,23 @@ int algo; // 0 = fifo, 1 = priority
 int disc_sock;
 int sock;
 pthread_t disc_thr;
+WorkerVector *worker_vec;
+pthread_mutex_t worker_vec_mut;
+
+typedef struct {
+    int conn_sock;
+    Worker worker;
+} worker_args_t;
+
+typedef struct {
+    int conn_sock;
+    char user[256];
+} client_args_t;
 
 void* discovery_thread();
 void* handle_connection(void* arg);
+void* handle_worker(void* arg);
+void* handle_client(void* arg);
 
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 5) {
@@ -32,6 +48,8 @@ int main(int argc, char** argv) {
     }
     disc_sock = get_discovery_socket(disc_port);
     sock = get_tcp_socket(port);
+    worker_vec = new_worker_vector();
+    pthread_mutex_init(&worker_vec_mut, NULL);
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
     pthread_detach(disc_thr);
     printf("[SCHEDULER] Started on port %d. Algorithm: %s\n", port, algo == 0 ? "FIFO" : "PRIORITY");
@@ -51,6 +69,7 @@ int main(int argc, char** argv) {
         pthread_create(&thr, NULL, handle_connection, conn_sock_ptr);
         pthread_detach(thr);
     }
+    pthread_mutex_destroy(&worker_vec_mut);
     return 0;
 }
 
@@ -94,7 +113,72 @@ void* discovery_thread() {
 void* handle_connection(void* arg) {
     int conn_sock = *(int*)arg;
     free(arg);
-    // TODO: read first message to identify
+    char buf[256];
+    int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
+    if (n < 0) {
+        error("scheduler: recv error");
+    }
+    char *tok = strtok(buf, " ");
+    if (!strcmp(tok, "WORKER")) {
+        tok = strtok(NULL, " ");
+        if (tok != NULL && !strcmp(tok, "SETUP")) {
+            tok = strtok(NULL, " ");
+            int cores, ram, gpu;
+            if (tok != NULL) {
+                sscanf(tok, "%d", &cores);
+                tok = strtok(NULL, " ");
+                if (tok != NULL) {
+                    sscanf(tok, "%d", &ram);
+                    tok = strtok(NULL, " ");
+                    if (tok != NULL) {
+                        sscanf(tok, "%d", &gpu);
+                        pthread_mutex_lock(&worker_vec_mut);
+                        Worker worker = {
+                            .id = worker_vec->size + 1,
+                            .cores = cores,
+                            .ram = ram,
+                            .gpu = gpu
+                        };
+                        push_back(worker_vec, worker);
+                        pthread_mutex_unlock(&worker_vec_mut);
+                        printf("[SCHEDULER] Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d\n",
+                                    worker.id, worker.cores, worker.ram, worker.gpu);
+                        worker_args_t* args = malloc(sizeof(worker_args_t));
+                        args->conn_sock = conn_sock;
+                        args->worker = worker;
+                        pthread_t thr;
+                        pthread_create(&thr, NULL, handle_worker, args);
+                        pthread_detach(thr);
+                    }
+                }
+            }
+        }
+    } else if (!strcmp(tok, "CLIENT")) {
+        tok = strtok(NULL, " ");
+        if (tok != NULL && !strcmp(tok, "USER")) {
+            tok = strtok(NULL, " ");
+            if (tok != NULL) {
+                printf("[SCHEDULER] Client '%s' connnected.\n", tok);
+                client_args_t* args = malloc(sizeof(client_args_t));
+                args->conn_sock = conn_sock;
+                strcpy(args->user, tok);
+                pthread_t thr;
+                pthread_create(&thr, NULL, handle_client, args);
+            }
+        }
+    }
     close(conn_sock);
+    return NULL;
+}
+
+void* handle_worker(void* arg) {
+    worker_args_t* args = (worker_args_t*)arg;
+    (void)args;
+    return NULL;
+}
+
+void* handle_client(void* arg) {
+    client_args_t* args = (client_args_t*)arg;
+    (void)args;
     return NULL;
 }
