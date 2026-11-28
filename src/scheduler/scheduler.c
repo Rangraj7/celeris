@@ -137,7 +137,8 @@ void* handle_connection(void* arg) {
                             .id = worker_vec->size + 1,
                             .cores = cores,
                             .ram = ram,
-                            .gpu = gpu
+                            .gpu = gpu,
+                            .state = ALIVE
                         };
                         push_back(worker_vec, worker);
                         pthread_mutex_unlock(&worker_vec_mut);

@@ -3,7 +3,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 
-enum JobState {
+typedef enum {
     WAITING,
     QUEUED,
     RUNNING,
@@ -13,7 +13,7 @@ enum JobState {
     LOST,
     FAILED_PERMANENT,
     INVALID
-};
+} JobState;
 
 typedef struct {
     JobState state;
@@ -30,7 +30,7 @@ typedef struct {
 JobQueue* queue;
 
 void init_queue() {
-    queue = (JobQueue*)(sizeof(JobQueue));
+    queue = (JobQueue*)malloc(sizeof(JobQueue));
     queue->head = 0;
     queue->tail = 0;
     queue->size = 1024;
