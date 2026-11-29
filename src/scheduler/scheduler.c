@@ -39,7 +39,7 @@ void* scheduler_thread();
 void wakeup_scheduler();
 void run_fifo();
 void run_prio();
-void send_job_to_worker(int worker_sock, Job job);
+void send_job_to_worker(int worker_sock, int worker_id, Job job);
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
@@ -331,7 +331,7 @@ void run_fifo() {
         queue->head = (queue->head + 1) % queue->size;
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&queue->mut);
-        send_job_to_worker(worker_sock, cur_job);
+        send_job_to_worker(worker_sock, worker_id, cur_job);
     }
 }
 
@@ -339,6 +339,6 @@ void run_prio() {
     
 }
 
-void send_job_to_worker(int worker_sock, Job job) {
+void send_job_to_worker(int worker_sock, int worker_id, Job job) {
 
 }

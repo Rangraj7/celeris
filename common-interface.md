@@ -5,24 +5,24 @@ Common utility functions in `utils.h`
 Keep updating this list and follow it
 
 *For connecting*:
-Worker to Scheduler: `WORKER CON`
-Client to Scheduler: `CLIENT CON`
-Scheduler replies with: `SCHEDULER <ip> <port>`
+Worker to Scheduler: `WORKER CON\n`
+Client to Scheduler: `CLIENT CON\n`
+Scheduler replies with: `SCHEDULER <ip> <port>\n`
 
-*All client messages*: `CLIENT <action> <data>`
-*All worker messages*: `WORKER <id> <action> <data>`
+*All client messages*: `CLIENT <action> <data>\n`
+*All worker messages*: `WORKER <id> <action> <data>\n`
 
-*First client message*: `CLIENT USER <username>` -> Scheduler returns `SCHEDULER LOGIN`
-*First worker message*: `WORKER SETUP <cores> <ram> <gpu>` -> Scheduler returns `SCHEDULER <id>` which is the id of this worker
+*First client message*: `CLIENT USER <username>\n` -> Scheduler returns `SCHEDULER LOGIN\n`
+*First worker message*: `WORKER SETUP <cores> <ram> <gpu>\n` -> Scheduler returns `SCHEDULER <id>\n` which is the id of this worker
 
 Both client, worker send 1 message, then wait for scheduler's reply before sending another message
 
 ### Client to Scheduler:
 
-Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>` -> Scheduler return `JOB <id>` where id is the assigned job id.
+Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>\n` -> Scheduler return `JOB <id>\n` where id is the assigned job id.
 
 ### Worker to Scheduler
 
 ### Scheduler to Worker
 
-Sending job: `JOB <job_id> <bin> <cores> <ram> <time> <gpu> <username>` -> worker replies with `ACCEPT <job_id>`  
+Sending job: `JOB <job_id> <bin> <cores> <ram> <time> <gpu> <username>\n`
