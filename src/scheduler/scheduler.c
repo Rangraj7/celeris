@@ -1,6 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include <string.h>
 #include <pthread.h>
 #include <errno.h>
+#include <time.h>
 #include "utils.h"
 #include "./udp.h"
 #include "./tcp.h"
@@ -13,13 +15,14 @@ int port;
 int algo; // 0 = fifo, 1 = priority
 int disc_sock;
 int sock;
-pthread_t disc_thr;
+pthread_t disc_thr, sched_thr;
 WorkerVector *worker_vec;
-pthread_mutex_t worker_vec_mut;
+pthread_mutex_t worker_vec_mut, sched_mut;
+pthread_cond_t sched_cond;
 
 typedef struct {
     int conn_sock;
-    Worker worker;
+    int worker_id;
 } worker_args_t;
 
 typedef struct {
@@ -31,6 +34,8 @@ void* discovery_thread();
 void* handle_connection(void* arg);
 void* handle_worker(void* arg);
 void* handle_client(void* arg);
+void* scheduler_thread();
+void wakeup_scheduler();
 
 int main(int argc, char** argv) {
     if (argc != 3 && argc != 5) {
@@ -52,8 +57,12 @@ int main(int argc, char** argv) {
     worker_vec = new_worker_vector();
     init_queue();
     pthread_mutex_init(&worker_vec_mut, NULL);
+    pthread_mutex_init(&sched_mut, NULL);
+    pthread_cond_init(&sched_cond, NULL);
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
+    pthread_create(&sched_thr, NULL, scheduler_thread, NULL);
     pthread_detach(disc_thr);
+    pthread_detach(sched_thr);
     printf("[SCHEDULER] Started on port %d. Algorithm: %s\n", port, algo == 0 ? "FIFO" : "PRIORITY");
     printf("[SCHEDULER] Discovery responder listening on UDP port %d.\n", disc_port);
     printf("[SCHEDULER] Listening for incoming connections...");
@@ -71,11 +80,10 @@ int main(int argc, char** argv) {
         pthread_create(&thr, NULL, handle_connection, conn_sock_ptr);
         pthread_detach(thr);
     }
-    pthread_mutex_destroy(&worker_vec_mut);
     return 0;
 }
 
-void get_local_ip(char* buf, struct sockaddr_in* addr) {
+void get_local_ip(char* buf, struct sockaddr_in* addr, size_t buf_len) {
     sprintf(buf, "127.0.0.1");
     int tmp = socket(AF_INET, SOCK_DGRAM, 0);
     if (tmp < 0) return;
@@ -83,7 +91,7 @@ void get_local_ip(char* buf, struct sockaddr_in* addr) {
         struct sockaddr_in local_addr;
         socklen_t len = sizeof(local_addr);
         if (getsockname(tmp, (struct sockaddr *)&local_addr, &len) == 0) {
-            inet_ntop(AF_INET, &local_addr.sin_addr, buf, sizeof(buf));
+            inet_ntop(AF_INET, &local_addr.sin_addr, buf, buf_len);
         }
     }
     close(tmp);
@@ -102,8 +110,8 @@ void* discovery_thread() {
         }
         buf[n] = '\0';
         if (!strcmp(buf, "WORKER CON")) {
-            char ip[INET_ADDRSTRLEN];
-            get_local_ip(ip, &saddr);
+            char ip[INET_ADDRSTRLEN+1];
+            get_local_ip(ip, &saddr, sizeof(ip)-1);
             char reply[256];
             sprintf(reply, "SCHEDULER %s %d", ip, port);
             sendto(disc_sock, reply, strlen(reply), 0, (struct sockaddr*)&saddr, slen);
@@ -121,18 +129,19 @@ void* handle_connection(void* arg) {
         error("scheduler: recv error");
     }
     buf[n] = '\0';
-    char *tok = strtok(buf, " ");
+    char *sptr;
+    char *tok = strtok_r(buf, " ", &sptr);
     if (!strcmp(tok, "WORKER")) {
-        tok = strtok(NULL, " ");
+        tok = strtok_r(NULL, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "SETUP")) {
-            tok = strtok(NULL, " ");
+            tok = strtok_r(NULL, " ", &sptr);
             int cores, ram, gpu;
             if (tok != NULL) {
                 sscanf(tok, "%d", &cores);
-                tok = strtok(NULL, " ");
+                tok = strtok_r(NULL, " ", &sptr);
                 if (tok != NULL) {
                     sscanf(tok, "%d", &ram);
-                    tok = strtok(NULL, " ");
+                    tok = strtok_r(NULL, " ", &sptr);
                     if (tok != NULL) {
                         sscanf(tok, "%d", &gpu);
                         pthread_mutex_lock(&worker_vec_mut);
@@ -149,7 +158,7 @@ void* handle_connection(void* arg) {
                                     worker.id, worker.cores, worker.ram, worker.gpu);
                         worker_args_t* args = malloc(sizeof(worker_args_t));
                         args->conn_sock = conn_sock;
-                        args->worker = worker;
+                        args->worker_id = worker.id;
                         pthread_t thr;
                         pthread_create(&thr, NULL, handle_worker, args);
                         pthread_detach(thr);
@@ -159,9 +168,9 @@ void* handle_connection(void* arg) {
             }
         }
     } else if (!strcmp(tok, "CLIENT")) {
-        tok = strtok(NULL, " ");
+        tok = strtok_r(NULL, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "USER")) {
-            tok = strtok(NULL, " ");
+            tok = strtok_r(NULL, " ", &sptr);
             if (tok != NULL) {
                 printf("[SCHEDULER] Client '%s' connnected.\n", tok);
                 client_args_t* args = malloc(sizeof(client_args_t));
@@ -181,14 +190,28 @@ void* handle_connection(void* arg) {
 void* handle_worker(void* arg) {
     worker_args_t* args = (worker_args_t*)arg;
     int conn_sock = args->conn_sock;
-    Worker worker = args->worker;
+    int worker_id = args->worker_id;
     free(args);
     char buf[1024];
-    sprintf(buf, "SCHEDULER %d", worker.id);
+    char tmp[1024];
+    sprintf(buf, "SCHEDULER %d", worker_id);
     if (send(conn_sock, buf, strlen(buf), 0) < 0) {
         close(conn_sock);
         error("scheduler: send error");
     }
+    while (1) {
+        int n = recv(conn_sock, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        buf[n] = '\0';
+        strcpy(tmp,buf);
+        char *sptr;
+        char *tok = strtok_r(tmp, " ", &sptr);
+    }
+    close(conn_sock);
+    printf("[SCHEDULER] Worker %d disconnected.", worker_id);
     return NULL;
 }
 
@@ -209,17 +232,44 @@ void* handle_client(void* arg) {
         int n = recv(conn_sock, buf, sizeof(buf), 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
-            error("scheduler: recv error");
+            break;
         }
+        buf[n] = '\0';
         strcpy(tmp,buf);
-        char *tok = strtok(tmp, " ");
+        char *sptr;
+        char *tok = strtok_r(tmp, " ", &sptr);
         if (!strcmp(tok, "SUBMIT")) {
             Job job;
             sscanf(buf, "SUBMIT %s %d %d %d %d %d", job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
-            job.id = get_next_job_id();
+            job.job_id = get_next_job_id();
             job.state = QUEUED;
+            strcpy(job.user, user);
             add_job(job);
+            wakeup_scheduler();
         }
+
+    }
+    close(conn_sock);
+    printf("[SCHEDULER] Client %s disconnected.", user);
+    return NULL;
+}
+
+void wakeup_scheduler() {
+    pthread_mutex_lock(&sched_mut);
+    pthread_cond_signal(&sched_cond);
+    pthread_mutex_unlock(&sched_mut);
+}
+
+void* scheduler_thread() {
+    while (1) {
+        // wakes up at least once per second
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 1;
+        pthread_mutex_lock(&sched_mut);
+        pthread_cond_timedwait(&sched_cond, &sched_mut, &ts);
+        pthread_mutex_unlock(&sched_mut);
+        // run sched
     }
     return NULL;
 }

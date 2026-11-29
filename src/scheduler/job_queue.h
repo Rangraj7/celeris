@@ -16,9 +16,10 @@ typedef enum {
 } JobState;
 
 typedef struct {
-    int id;
+    int job_id;
     char bin[1024];
     int cores, ram, time, prio, gpu;
+    char user[256];
     JobState state;
 } Job;
 
