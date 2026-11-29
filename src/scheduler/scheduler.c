@@ -251,6 +251,7 @@ void* handle_client(void* arg) {
             sscanf(buf, "SUBMIT %s %d %d %d %d %d", job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
             job.job_id = get_next_job_id();
             job.state = QUEUED;
+            job.queued_at = time(NULL);
             strcpy(job.user, user);
             if (add_job(job) < 0) {
                 if (send_msg(conn_sock, "QUEUE_FULL") < 0) break;
@@ -293,11 +294,11 @@ void* scheduler_thread() {
 void run_fifo() {
     while (1) {
         pthread_mutex_lock(&queue->mut);
-        if (queue->head == queue->tail) {
+        if (queue->size == 0) {
             pthread_mutex_unlock(&queue->mut);
             break;
         }
-        Job *job = &queue->jobs[queue->head];
+        Job *job = &queue->jobs[0];
         int worker_ind = -1;
         pthread_mutex_lock(&worker_vec_mut);
         for (size_t i = 0; i < worker_vec->size; i++) {
@@ -318,9 +319,8 @@ void run_fifo() {
         w->free_gpu -= job->gpu;
         int worker_sock = w->conn_sock;
         int worker_id = w->id;
-        Job cur_job = *job;
+        Job cur_job = remove_job_at(0);
         cur_job.state = RUNNING;
-        queue->head = (queue->head + 1) % queue->size;
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&queue->mut);
         send_job_to_worker(worker_sock, worker_id, cur_job);
@@ -328,7 +328,51 @@ void run_fifo() {
 }
 
 void run_prio() {
-
+    while (1) {
+        pthread_mutex_lock(&queue->mut);
+        if (queue->size == 0) {
+            pthread_mutex_unlock(&queue->mut);
+            break;
+        }
+        pthread_mutex_lock(&worker_vec_mut);
+        time_t now = time(NULL);
+        int best_prio = 4;
+        int best_job_ind = -1, best_worker_ind = -1;
+        for (int i = 0; i < queue->size; i++) {
+            Job *job = &queue->jobs[i];
+            int prio = get_priority(job, now);
+            if (prio >= best_prio) continue;
+            int worker_ind = -1;
+            for (size_t j = 0; j < worker_vec->size; j++) {
+                Worker *w = &worker_vec->workers[j];
+                if (w->state == ALIVE && w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
+                    worker_ind = (int)j;
+                    break;
+                }
+            }
+            if (worker_ind != -1) {
+                best_job_ind = i;
+                best_worker_ind = worker_ind;
+                best_prio = prio;
+            }
+        }
+        if (best_job_ind == -1) {
+            pthread_mutex_unlock(&worker_vec_mut);
+            pthread_mutex_unlock(&queue->mut);
+            break;
+        }
+        Worker *w = &worker_vec->workers[best_worker_ind];
+        Job job = remove_job_at(best_job_ind);
+        w->free_cores -= job.cores;
+        w->free_ram -= job.ram;
+        w->free_gpu -= job.gpu;
+        int worker_sock = w->conn_sock;
+        int worker_id = w->id;
+        job.state = RUNNING;
+        pthread_mutex_unlock(&worker_vec_mut);
+        pthread_mutex_unlock(&queue->mut);
+        send_job_to_worker(worker_sock, worker_id, job);
+    }
 }
 
 void send_job_to_worker(int worker_sock, int worker_id, Job job) {
