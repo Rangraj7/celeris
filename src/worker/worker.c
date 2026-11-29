@@ -9,6 +9,9 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#include<errno.h>
+#include<limits.h>
+#include<stdint.h>
 
 static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
@@ -18,32 +21,105 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     ctx->discovery_port = DEFAULT_DISCOVERY_PORT;
     ctx->is_root = (geteuid() == 0);
 
-    /* TODO:
-     * 1. Check if argv[1] and argv[2] are optional [<scheduler_ip> <scheduler_port>]
-     *    (i.e. don't start with '-'). If so, save them and set ctx->has_fallback = true.
-     * 2. Loop through remaining flags:
-     *      -cores <num>          (required)
-     *      -ram <MB>             (required)
-     *      -gpu <num>            (optional, default 0)
-     *      -discovery-port <p>   (optional, default 9999)
-     * 3. Validate that -cores and -ram were provided and are > 0. Return -1 on error.
-     */
-    (void)argc;
-    (void)argv;
+    int i=1;
+    if (i < argc && argv[i][0] != '-') {
+        if (i + 1 >= argc ||
+            strlen(argv[i]) >= sizeof(ctx->fallback_ip)) {
+            return -1;
+        }
+        strcpy(ctx->fallback_ip, argv[i++]);
+
+        const char *port_text = argv[i++];
+        char *end;
+        errno = 0;
+
+        long long port = strtoll(port_text, &end, 10);
+        if (errno != 0 || end == port_text || *end != '\0' || port < 1 || port > 65535)
+            return -1;
+
+        ctx->fallback_port = (int)port;
+        ctx->has_fallback = true;
+    }
+
+    while (i < argc) {
+        const char *flag = argv[i++];
+        if (i >= argc) {
+            return -1;  /* Missing value after flag. */
+        }
+
+        const char *value = argv[i++];
+        int *destination;
+        int min = 1;
+        int max = INT_MAX;
+
+        if(strcmp(flag,"-cores") == 0){
+            destination = &ctx->cores;
+        }else if(strcmp(flag,"-ram") == 0){
+            destination = &ctx->ram_mb;
+        }else if(strcmp(flag,"-gpu") == 0){
+            destination = &ctx->gpu;
+            min = 0;
+        }else if(strcmp(flag,"-discovery-port") == 0){
+            destination = &ctx->discovery_port;
+            max = 65535;
+        }else{
+            return -1;  // unknown flag
+        }
+
+        char *end;
+        errno = 0;
+        long long number = strtoll(value, &end, 10);
+        if(errno!=0 || end==value || number<min || number>max || (*end)!='\0')
+            return -1;
+
+        *destination = (int)number;
+    }
+
+    if (ctx->cores <= 0 || ctx->ram_mb <= 0) {
+        return -1;  //required flags missing
+    }
     return 0;
 }
 
 static void clamp_hardware_limits(WorkerContext *ctx) {
-    /* TODO:
-     * 1. Get real CPU cores via sysconf(_SC_NPROCESSORS_ONLN).
-     *    If ctx->cores > real_cores, clamp it and log a warning with log_line().
-     * 2. Get real RAM in MB:
-     *    - Linux: sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE)
-     *    - macOS (#ifdef __APPLE__): sysctlbyname("hw.memsize", ...) or sysconf
-     *    If ctx->ram_mb > real_ram_mb, clamp it and log a warning with log_line().
-     * 3. Leave ctx->gpu untouched.
-     */
-    (void)ctx;
+    long real_cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (real_cores <= 0) {
+        log_line("WORKER", "Could not find CPU core count.");
+        exit(1);
+    }
+     if (ctx->cores > real_cores) {
+        log_line("WORKER","Warning: requested %d cores, but only %ld available. Clamping.",ctx->cores, real_cores);
+        ctx->cores = (int)real_cores;
+    }
+
+    uint64_t ram_bytes;
+    #ifdef __APPLE__
+        size_t size = sizeof(ram_bytes);
+        if (sysctlbyname("hw.memsize", &ram_bytes, &size, NULL, 0) != 0) {
+            log_line("WORKER", "Could not find RAM size.");
+            exit(1);
+        }
+    #else
+        long pages = sysconf(_SC_PHYS_PAGES);
+        long page_size = sysconf(_SC_PAGESIZE);
+        if (pages <= 0 || page_size <= 0) {
+            log_line("WORKER", "Could not find RAM size.");
+            exit(1);
+        }
+
+        ram_bytes = (uint64_t)pages * (uint64_t)page_size;
+    #endif
+        //convert bytes to MB
+        uint64_t real_ram_mb = ram_bytes / (1024ULL * 1024ULL);
+        if (real_ram_mb == 0) {
+            log_line("WORKER", "Invalid RAM size.");
+            exit(1);
+        }
+
+        if ((uint64_t)ctx->ram_mb > real_ram_mb) {
+            log_line("WORKER","Warning: requested %dMB RAM, but only %lluMB available. Clamping.",ctx->ram_mb, (unsigned long long)real_ram_mb);
+            ctx->ram_mb = (int)real_ram_mb;
+        }
 }
 
 int main(int argc, char **argv) {
