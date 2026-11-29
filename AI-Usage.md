@@ -1,2 +1,4 @@
 Makefile: https://claude.ai/share/133f8bdd-99ba-49d5-bdd1-18f68f2c4e16
 https://claude.ai/share/05519ac5-6aec-467b-8f5d-970d923f2b2f
+
+Generating boilerplate and explaining requirements: https://share.gemini.google/QGPjBbtHp5o7
