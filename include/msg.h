@@ -1,9 +1,5 @@
 #pragma once
 
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
-
 // Header-only message helpers. All functions are static inline, so this header can be
 // included from any number of .c files without link errors.
 // The including file must make POSIX.1-2008 visible (e.g. #define _POSIX_C_SOURCE 200809L
@@ -85,7 +81,7 @@ static inline int send_msg(int sock, const char* fmt, ...) {
     size_t left = (size_t)len;
     while (left > 0) {
         // MSG_NOSIGNAL: a closed peer returns EPIPE instead of killing the process with SIGPIPE
-        ssize_t n = send(sock, p, left, MSG_NOSIGNAL);
+        ssize_t n = send(sock, p, left, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
