@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <signal.h>
 #include "utils.h"
 #include "./udp.h"
 #include "./tcp.h"
@@ -36,8 +37,12 @@ void* handle_worker(void* arg);
 void* handle_client(void* arg);
 void* scheduler_thread();
 void wakeup_scheduler();
+void run_fifo();
+void run_prio();
+void send_job_to_worker(int worker_sock, Job job);
 
 int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
     if (argc != 3 && argc != 5) {
         error("scheduler: invalid arguments");
     }
@@ -65,7 +70,7 @@ int main(int argc, char** argv) {
     pthread_detach(sched_thr);
     printf("[SCHEDULER] Started on port %d. Algorithm: %s\n", port, algo == 0 ? "FIFO" : "PRIORITY");
     printf("[SCHEDULER] Discovery responder listening on UDP port %d.\n", disc_port);
-    printf("[SCHEDULER] Listening for incoming connections...");
+    printf("[SCHEDULER] Listening for incoming connections...\n");
     while (1) {
         struct sockaddr_in saddr;
         socklen_t slen = sizeof(saddr);
@@ -126,12 +131,13 @@ void* handle_connection(void* arg) {
     char buf[256];
     int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
     if (n <= 0) {
-        error("scheduler: recv error");
+        close(conn_sock);
+        return NULL;
     }
     buf[n] = '\0';
     char *sptr;
     char *tok = strtok_r(buf, " ", &sptr);
-    if (!strcmp(tok, "WORKER")) {
+    if (tok != NULL && !strcmp(tok, "WORKER")) {
         tok = strtok_r(NULL, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "SETUP")) {
             tok = strtok_r(NULL, " ", &sptr);
@@ -147,13 +153,24 @@ void* handle_connection(void* arg) {
                         pthread_mutex_lock(&worker_vec_mut);
                         Worker worker = {
                             .id = worker_vec->size + 1,
+                            .conn_sock = conn_sock,
                             .cores = cores,
                             .ram = ram,
                             .gpu = gpu,
+                            .free_cores = cores,
+                            .free_ram = ram,
+                            .free_gpu = gpu,
                             .state = ALIVE
                         };
+                        sprintf(buf, "SCHEDULER %d", worker.id);
+                        if (send(conn_sock, buf, strlen(buf), 0) < 0) {
+                            close(conn_sock);
+                            pthread_mutex_unlock(&worker_vec_mut);
+                            return NULL;
+                        }
                         push_back(worker_vec, worker);
                         pthread_mutex_unlock(&worker_vec_mut);
+                        wakeup_scheduler();
                         printf("[SCHEDULER] Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d\n",
                                     worker.id, worker.cores, worker.ram, worker.gpu);
                         worker_args_t* args = malloc(sizeof(worker_args_t));
@@ -167,7 +184,7 @@ void* handle_connection(void* arg) {
                 }
             }
         }
-    } else if (!strcmp(tok, "CLIENT")) {
+    } else if (tok != NULL && !strcmp(tok, "CLIENT")) {
         tok = strtok_r(NULL, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "USER")) {
             tok = strtok_r(NULL, " ", &sptr);
@@ -194,13 +211,8 @@ void* handle_worker(void* arg) {
     free(args);
     char buf[1024];
     char tmp[1024];
-    sprintf(buf, "SCHEDULER %d", worker_id);
-    if (send(conn_sock, buf, strlen(buf), 0) < 0) {
-        close(conn_sock);
-        error("scheduler: send error");
-    }
     while (1) {
-        int n = recv(conn_sock, buf, sizeof(buf), 0);
+        int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
@@ -211,7 +223,15 @@ void* handle_worker(void* arg) {
         char *tok = strtok_r(tmp, " ", &sptr);
     }
     close(conn_sock);
-    printf("[SCHEDULER] Worker %d disconnected.", worker_id);
+    pthread_mutex_lock(&worker_vec_mut);
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        if (worker_vec->workers[i].id == worker_id) {
+            worker_vec->workers[i].state = DEAD;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&worker_vec_mut);
+    printf("[SCHEDULER] Worker %d disconnected.\n", worker_id);
     return NULL;
 }
 
@@ -226,10 +246,10 @@ void* handle_client(void* arg) {
     sprintf(buf, "SCHEDULER LOGIN");
     if (send(conn_sock, buf, strlen(buf), 0) < 0) {
         close(conn_sock);
-        error("scheduler: send error");
+        return NULL;
     }
     while (1) {
-        int n = recv(conn_sock, buf, sizeof(buf), 0);
+        int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
@@ -238,7 +258,7 @@ void* handle_client(void* arg) {
         strcpy(tmp,buf);
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
-        if (!strcmp(tok, "SUBMIT")) {
+        if (tok != NULL && !strcmp(tok, "SUBMIT")) {
             Job job;
             sscanf(buf, "SUBMIT %s %d %d %d %d %d", job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
             job.job_id = get_next_job_id();
@@ -250,7 +270,7 @@ void* handle_client(void* arg) {
 
     }
     close(conn_sock);
-    printf("[SCHEDULER] Client %s disconnected.", user);
+    printf("[SCHEDULER] Client %s disconnected.\n", user);
     return NULL;
 }
 
@@ -269,7 +289,56 @@ void* scheduler_thread() {
         pthread_mutex_lock(&sched_mut);
         pthread_cond_timedwait(&sched_cond, &sched_mut, &ts);
         pthread_mutex_unlock(&sched_mut);
-        // run sched
+        if (algo == 0) {
+            run_fifo();
+        } else if (algo == 1) {
+            run_prio();
+        }
     }
     return NULL;
+}
+
+void run_fifo() {
+    while (1) {
+        pthread_mutex_lock(&queue->mut);
+        if (queue->head == queue->tail) {
+            pthread_mutex_unlock(&queue->mut);
+            break;
+        }
+        Job *job = &queue->jobs[queue->head];
+        int worker_ind = -1;
+        pthread_mutex_lock(&worker_vec_mut);
+        for (size_t i = 0; i < worker_vec->size; i++) {
+            Worker *w = &worker_vec->workers[i];
+            if (w->state == ALIVE && w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
+                worker_ind = (int)i;
+                break;
+            }
+        }
+        if (worker_ind == -1) {
+            pthread_mutex_unlock(&worker_vec_mut);
+            pthread_mutex_unlock(&queue->mut);
+            break;
+        }
+        Worker *w = &worker_vec->workers[worker_ind];
+        w->free_cores -= job->cores;
+        w->free_ram -= job->ram;
+        w->free_gpu -= job->gpu;
+        int worker_sock = w->conn_sock;
+        int worker_id = w->id;
+        Job cur_job = *job;
+        cur_job.state = RUNNING;
+        queue->head = (queue->head + 1) % queue->size;
+        pthread_mutex_unlock(&worker_vec_mut);
+        pthread_mutex_unlock(&queue->mut);
+        send_job_to_worker(worker_sock, cur_job);
+    }
+}
+
+void run_prio() {
+    
+}
+
+void send_job_to_worker(int worker_sock, Job job) {
+
 }

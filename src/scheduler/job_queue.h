@@ -79,3 +79,15 @@ Job fetch_job() {
     pthread_mutex_unlock(&queue->mut);
     return res;
 }
+
+Job peek_job() {
+    pthread_mutex_lock(&queue->mut);
+    if (queue->head == queue->tail) {
+        pthread_mutex_unlock(&queue->mut);
+        Job tmp = {.state = INVALID};
+        return tmp;
+    }
+    Job res = queue->jobs[queue->head];
+    pthread_mutex_unlock(&queue->mut);
+    return res;
+}
