@@ -1,5 +1,8 @@
-#ifndef MSG_H
-#define MSG_H
+#pragma once
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 // Header-only message helpers. All functions are static inline, so this header can be
 // included from any number of .c files without link errors.
@@ -125,5 +128,3 @@ static inline int send_udp_msg(int sock, const struct sockaddr_in* to, socklen_t
     } while (n < 0 && errno == EINTR);
     return n == len ? 0 : -1;
 }
-
-#endif
