@@ -6,6 +6,7 @@
 #include "./tcp.h"
 #include "./worker.h"
 #include "./worker_vector.h"
+#include "./job_queue.h"
 
 int disc_port = 9999;
 int port;
@@ -49,6 +50,7 @@ int main(int argc, char** argv) {
     disc_sock = get_discovery_socket(disc_port);
     sock = get_tcp_socket(port);
     worker_vec = new_worker_vector();
+    init_queue();
     pthread_mutex_init(&worker_vec_mut, NULL);
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
     pthread_detach(disc_thr);
@@ -115,9 +117,10 @@ void* handle_connection(void* arg) {
     free(arg);
     char buf[256];
     int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
-    if (n < 0) {
+    if (n <= 0) {
         error("scheduler: recv error");
     }
+    buf[n] = '\0';
     char *tok = strtok(buf, " ");
     if (!strcmp(tok, "WORKER")) {
         tok = strtok(NULL, " ");
@@ -150,6 +153,7 @@ void* handle_connection(void* arg) {
                         pthread_t thr;
                         pthread_create(&thr, NULL, handle_worker, args);
                         pthread_detach(thr);
+                        return NULL;
                     }
                 }
             }
@@ -165,6 +169,8 @@ void* handle_connection(void* arg) {
                 strcpy(args->user, tok);
                 pthread_t thr;
                 pthread_create(&thr, NULL, handle_client, args);
+                pthread_detach(thr);
+                return NULL;
             }
         }
     }
@@ -174,10 +180,13 @@ void* handle_connection(void* arg) {
 
 void* handle_worker(void* arg) {
     worker_args_t* args = (worker_args_t*)arg;
-    char buf[256];
-    sprintf(buf, "SCHEDULER %d", args->worker.id);
-    if (send(args->conn_sock, buf, strlen(buf), 0) < 0) {
-        close(args->conn_sock);
+    int conn_sock = args->conn_sock;
+    Worker worker = args->worker;
+    free(args);
+    char buf[1024];
+    sprintf(buf, "SCHEDULER %d", worker.id);
+    if (send(conn_sock, buf, strlen(buf), 0) < 0) {
+        close(conn_sock);
         error("scheduler: send error");
     }
     return NULL;
@@ -185,6 +194,32 @@ void* handle_worker(void* arg) {
 
 void* handle_client(void* arg) {
     client_args_t* args = (client_args_t*)arg;
-    (void)args;
+    int conn_sock = args->conn_sock;
+    char user[256];
+    strcpy(user, args->user);
+    free(args);
+    char buf[1024];
+    char tmp[1024];
+    sprintf(buf, "SCHEDULER LOGIN");
+    if (send(conn_sock, buf, strlen(buf), 0) < 0) {
+        close(conn_sock);
+        error("scheduler: send error");
+    }
+    while (1) {
+        int n = recv(conn_sock, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            error("scheduler: recv error");
+        }
+        strcpy(tmp,buf);
+        char *tok = strtok(tmp, " ");
+        if (!strcmp(tok, "SUBMIT")) {
+            Job job;
+            sscanf(buf, "SUBMIT %s %d %d %d %d %d", job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
+            job.id = get_next_job_id();
+            job.state = QUEUED;
+            add_job(job);
+        }
+    }
     return NULL;
 }
