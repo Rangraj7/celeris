@@ -20,3 +20,9 @@ Both client, worker send 1 message, then wait for scheduler's reply before sendi
 ### Client to Scheduler:
 
 Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>` -> Scheduler return `JOB <id>` where id is the assigned job id.
+
+### Worker to Scheduler
+
+### Scheduler to Worker
+
+Sending job: `JOB <job_id> <bin> <cores> <ram> <time> <gpu> <username>` -> worker replies with `ACCEPT <job_id>`  
