@@ -5,6 +5,7 @@
 #include <time.h>
 #include <signal.h>
 #include "utils.h"
+#include "msg.h"
 #include "./udp.h"
 #include "./tcp.h"
 #include "./worker.h"
@@ -24,11 +25,13 @@ pthread_cond_t sched_cond;
 typedef struct {
     int conn_sock;
     int worker_id;
+    msg_reader_t reader;
 } worker_args_t;
 
 typedef struct {
     int conn_sock;
     char user[256];
+    msg_reader_t reader;
 } client_args_t;
 
 void* discovery_thread();
@@ -108,18 +111,13 @@ void* discovery_thread() {
         struct sockaddr_in saddr;
         socklen_t slen = sizeof(saddr);
         memset(&saddr, 0, slen);
-        ssize_t n = recvfrom(disc_sock, buf, sizeof(buf) - 1, 0, (struct sockaddr*)&saddr, &slen);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        if (recv_udp_msg(disc_sock, buf, sizeof(buf), &saddr, &slen) < 0) {
             error("scheduler: recv error");
         }
-        buf[n] = '\0';
-        if (!strcmp(buf, "WORKER CON")) {
+        if (!strcmp(buf, "WORKER CON") || !strcmp(buf, "CLIENT CON")) {
             char ip[INET_ADDRSTRLEN+1];
             get_local_ip(ip, &saddr, sizeof(ip)-1);
-            char reply[256];
-            sprintf(reply, "SCHEDULER %s %d", ip, port);
-            sendto(disc_sock, reply, strlen(reply), 0, (struct sockaddr*)&saddr, slen);
+            send_udp_msg(disc_sock, &saddr, slen, "SCHEDULER %s %d", ip, port);
         }
     }
     return NULL;
@@ -128,13 +126,13 @@ void* discovery_thread() {
 void* handle_connection(void* arg) {
     int conn_sock = *(int*)arg;
     free(arg);
+    msg_reader_t reader;
+    msg_reader_init(&reader, conn_sock);
     char buf[256];
-    int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) {
+    if (!recv_msg(&reader, buf, sizeof(buf))) {
         close(conn_sock);
         return NULL;
     }
-    buf[n] = '\0';
     char *sptr;
     char *tok = strtok_r(buf, " ", &sptr);
     if (tok != NULL && !strcmp(tok, "WORKER")) {
@@ -162,8 +160,7 @@ void* handle_connection(void* arg) {
                             .free_gpu = gpu,
                             .state = ALIVE
                         };
-                        sprintf(buf, "SCHEDULER %d", worker.id);
-                        if (send(conn_sock, buf, strlen(buf), 0) < 0) {
+                        if (send_msg(conn_sock, "SCHEDULER %d", worker.id) < 0) {
                             close(conn_sock);
                             pthread_mutex_unlock(&worker_vec_mut);
                             return NULL;
@@ -176,6 +173,7 @@ void* handle_connection(void* arg) {
                         worker_args_t* args = malloc(sizeof(worker_args_t));
                         args->conn_sock = conn_sock;
                         args->worker_id = worker.id;
+                        args->reader = reader;
                         pthread_t thr;
                         pthread_create(&thr, NULL, handle_worker, args);
                         pthread_detach(thr);
@@ -193,6 +191,7 @@ void* handle_connection(void* arg) {
                 client_args_t* args = malloc(sizeof(client_args_t));
                 args->conn_sock = conn_sock;
                 strcpy(args->user, tok);
+                args->reader = reader;
                 pthread_t thr;
                 pthread_create(&thr, NULL, handle_client, args);
                 pthread_detach(thr);
@@ -208,16 +207,11 @@ void* handle_worker(void* arg) {
     worker_args_t* args = (worker_args_t*)arg;
     int conn_sock = args->conn_sock;
     int worker_id = args->worker_id;
+    msg_reader_t reader = args->reader;
     free(args);
-    char buf[1024];
-    char tmp[1024];
-    while (1) {
-        int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
-        buf[n] = '\0';
+    char buf[MSG_MAX_LEN];
+    char tmp[MSG_MAX_LEN];
+    while (recv_msg(&reader, buf, sizeof(buf))) {
         strcpy(tmp,buf);
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
@@ -240,21 +234,15 @@ void* handle_client(void* arg) {
     int conn_sock = args->conn_sock;
     char user[256];
     strcpy(user, args->user);
+    msg_reader_t reader = args->reader;
     free(args);
-    char buf[1024];
-    char tmp[1024];
-    sprintf(buf, "SCHEDULER LOGIN");
-    if (send(conn_sock, buf, strlen(buf), 0) < 0) {
+    char buf[MSG_MAX_LEN];
+    char tmp[MSG_MAX_LEN];
+    if (send_msg(conn_sock, "SCHEDULER LOGIN") < 0) {
         close(conn_sock);
         return NULL;
     }
-    while (1) {
-        int n = recv(conn_sock, buf, sizeof(buf) - 1, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
-        buf[n] = '\0';
+    while (recv_msg(&reader, buf, sizeof(buf))) {
         strcpy(tmp,buf);
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
@@ -266,6 +254,7 @@ void* handle_client(void* arg) {
             strcpy(job.user, user);
             add_job(job);
             wakeup_scheduler();
+            if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
         }
 
     }
@@ -336,7 +325,7 @@ void run_fifo() {
 }
 
 void run_prio() {
-    
+
 }
 
 void send_job_to_worker(int worker_sock, int worker_id, Job job) {
