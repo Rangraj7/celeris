@@ -252,9 +252,12 @@ void* handle_client(void* arg) {
             job.job_id = get_next_job_id();
             job.state = QUEUED;
             strcpy(job.user, user);
-            add_job(job);
-            wakeup_scheduler();
-            if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
+            if (add_job(job) < 0) {
+                if (send_msg(conn_sock, "QUEUE_FULL") < 0) break;
+            } else {
+                wakeup_scheduler();
+                if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
+            }
         }
 
     }

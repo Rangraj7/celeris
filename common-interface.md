@@ -19,7 +19,7 @@ Both client, worker send 1 message, then wait for scheduler's reply before sendi
 
 ### Client to Scheduler:
 
-Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>\n` -> Scheduler return `JOB <id>\n` where id is the assigned job id.
+Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>\n` -> Scheduler return `JOB <id>\n` where id is the assigned job id or `QUEUE_FULL` when queue is full.
 
 ### Worker to Scheduler
 
