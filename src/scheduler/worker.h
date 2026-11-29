@@ -1,5 +1,8 @@
 #pragma once
 
+#include <pthread.h>
+#include <stdio.h>
+
 typedef enum {
     ALIVE,
     SUSPECTED,
@@ -18,6 +21,7 @@ typedef struct {
     int free_gpu;
     int jobs;
     WorkerState state;
+    pthread_mutex_t *sock_mut;
 } Worker;
 
 void state_to_str(WorkerState state, char* buf) {

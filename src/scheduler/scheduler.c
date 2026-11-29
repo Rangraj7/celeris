@@ -1,11 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
+#include "msg.h"
 #include <string.h>
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include "utils.h"
-#include "msg.h"
 #include "./udp.h"
 #include "./tcp.h"
 #include "./worker.h"
@@ -42,7 +43,7 @@ void* scheduler_thread();
 void wakeup_scheduler();
 void run_fifo();
 void run_prio();
-void send_job_to_worker(int worker_sock, int worker_id, Job job);
+void send_job_to_worker(int worker_sock, int worker_id, Job job, pthread_mutex_t* sock_mut);
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
@@ -148,6 +149,8 @@ void* handle_connection(void* arg) {
                     tok = strtok_r(NULL, " ", &sptr);
                     if (tok != NULL) {
                         sscanf(tok, "%d", &gpu);
+                        pthread_mutex_t *sock_mut = malloc(sizeof(pthread_mutex_t));
+                        pthread_mutex_init(sock_mut, NULL);
                         pthread_mutex_lock(&worker_vec_mut);
                         Worker worker = {
                             .id = worker_vec->size + 1,
@@ -159,11 +162,14 @@ void* handle_connection(void* arg) {
                             .free_ram = ram,
                             .free_gpu = gpu,
                             .jobs = 0,
-                            .state = ALIVE
+                            .state = ALIVE,
+                            .sock_mut = sock_mut
                         };
                         if (send_msg(conn_sock, "SCHEDULER %d", worker.id) < 0) {
                             close(conn_sock);
                             pthread_mutex_unlock(&worker_vec_mut);
+                            pthread_mutex_destroy(sock_mut);
+                            free(sock_mut);
                             return NULL;
                         }
                         push_back(worker_vec, worker);
@@ -261,13 +267,22 @@ void* handle_client(void* arg) {
                 if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
             }
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
+            int err = 0;
             pthread_mutex_lock(&worker_vec_mut);
-            if (send_msg(conn_sock, "WORKERS %d", worker_vec->size) < 0) break;
-            for (int i = 0; i < worker_vec->size; i++) {
+            if (send_msg(conn_sock, "WORKERS %d", (int)worker_vec->size) < 0) {
+                err = 1;
+                break;
+            }
+            for (size_t i = 0; i < worker_vec->size; i++) {
                 Worker *w = &worker_vec->workers[i];
                 state_to_str(w->state, buf);
-                if (send_msg(conn_sock, "%d %s %d %d %d %d", w->id, buf, w->cores, w->ram, w->gpu, w->jobs) < 0) break;
+                if (send_msg(conn_sock, "%d %s %d %d %d %d", w->id, buf, w->cores, w->ram, w->gpu, w->jobs) < 0) {
+                    err = 1;
+                    break;
+                }
             }
+            pthread_mutex_unlock(&worker_vec_mut);
+            if (err) break;
         }
     }
     close(conn_sock);
@@ -326,13 +341,14 @@ void run_fifo() {
         w->free_ram -= job->ram;
         w->free_gpu -= job->gpu;
         w->jobs++;
+        pthread_mutex_t *mut = w->sock_mut;
         int worker_sock = w->conn_sock;
         int worker_id = w->id;
         Job cur_job = remove_job_at(0);
         cur_job.state = RUNNING;
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&queue->mut);
-        send_job_to_worker(worker_sock, worker_id, cur_job);
+        send_job_to_worker(worker_sock, worker_id, cur_job, mut);
     }
 }
 
@@ -376,15 +392,67 @@ void run_prio() {
         w->free_ram -= job.ram;
         w->free_gpu -= job.gpu;
         w->jobs++;
+        pthread_mutex_t *mut = w->sock_mut;
         int worker_sock = w->conn_sock;
         int worker_id = w->id;
         job.state = RUNNING;
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&queue->mut);
-        send_job_to_worker(worker_sock, worker_id, job);
+        send_job_to_worker(worker_sock, worker_id, job, mut);
     }
 }
 
-void send_job_to_worker(int worker_sock, int worker_id, Job job) {
+void worker_send_failure(int worker_sock, int worker_id, Job job) {
+    pthread_mutex_lock(&worker_vec_mut);
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        if (worker_vec->workers[i].id == worker_id) {
+            worker_vec->workers[i].state = DEAD;
+            worker_vec->workers[i].jobs--;
+            worker_vec->workers[i].free_cores += job.cores;
+            worker_vec->workers[i].free_ram += job.ram;
+            worker_vec->workers[i].free_gpu += job.gpu;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&worker_vec_mut);
+    shutdown(worker_sock, SHUT_RDWR);
+    job.state = QUEUED;
+    add_job(job);
+    wakeup_scheduler();
+}
 
+void send_job_to_worker(int worker_sock, int worker_id, Job job, pthread_mutex_t* sock_mut) {
+    FILE* fp = NULL;
+    size_t file_size = 0;
+    struct stat st;
+    if (stat(job.bin, &st) == 0 && S_ISREG(st.st_mode)) {
+        fp = fopen(job.bin, "rb");
+        if (fp != NULL) {
+            file_size = (size_t)st.st_size;
+        }
+    }
+    pthread_mutex_lock(sock_mut);
+    if (send_msg(worker_sock, "JOB %d %s %d %d %d %d %s %zu", job.job_id, job.bin, job.cores, job.ram, job.time, job.gpu, job.user, file_size) < 0) {
+        if (fp) fclose(fp);
+        pthread_mutex_unlock(sock_mut);
+        worker_send_failure(worker_sock, worker_id, job);
+        return;
+    }
+    if (fp != NULL && file_size > 0) {
+        char chunk[MSG_MAX_LEN];
+        size_t rem = file_size;
+        while (rem > 0) {
+            size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
+            size_t got = fread(chunk, 1, to_read, fp);
+            if (got == 0 || send_bytes(worker_sock, chunk, got) < 0) {
+                fclose(fp);
+                pthread_mutex_unlock(sock_mut);
+                worker_send_failure(worker_sock, worker_id, job);
+                return;
+            }
+            rem -= got;
+        }
+        fclose(fp);
+    }
+    pthread_mutex_unlock(sock_mut);
 }

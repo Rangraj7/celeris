@@ -2,8 +2,17 @@
 
 // Header-only message helpers. All functions are static inline, so this header can be
 // included from any number of .c files without link errors.
-// The including file must make POSIX.1-2008 visible (e.g. #define _POSIX_C_SOURCE 200809L
-// before any #include) for MSG_NOSIGNAL.
+// Portable to Linux and macOS.
+//   Linux: the including file must make POSIX.1-2008 visible (e.g. #define _POSIX_C_SOURCE
+//          200809L before any #include) for MSG_NOSIGNAL.
+//   macOS: SO_NOSIGPIPE is used instead. Apple's headers hide it under _POSIX_C_SOURCE
+//          unless _DARWIN_C_SOURCE is defined; this header defines it for you, but that only
+//          takes effect if msg.h is included before any other system header (or you
+//          define _DARWIN_C_SOURCE yourself).
+
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 
 #include <stddef.h>
 #include <string.h>
@@ -13,6 +22,31 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+
+// Writing to a socket whose peer has closed raises SIGPIPE, which kills the process by
+// default. Linux suppresses it per call (MSG_NOSIGNAL); macOS per socket (SO_NOSIGPIPE).
+#if defined(__APPLE__)
+#  ifndef SO_NOSIGPIPE
+#    error "SO_NOSIGPIPE not visible: include msg.h first, or #define _DARWIN_C_SOURCE before any #include"
+#  endif
+#  define MSG_SEND_FLAGS_ 0
+#else
+#  ifndef MSG_NOSIGNAL
+#    error "MSG_NOSIGNAL not visible: #define _POSIX_C_SOURCE 200809L before any #include"
+#  endif
+#  define MSG_SEND_FLAGS_ MSG_NOSIGNAL
+#endif
+
+// Internal: on macOS, mark the socket so send() returns EPIPE instead of raising SIGPIPE.
+// Idempotent and cheap; called before every TCP send so no separate setup call is needed.
+static inline void msg_nosigpipe_(int sock) {
+#if defined(__APPLE__)
+    int one = 1;
+    (void)setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)sock;
+#endif
+}
 
 // Maximum message length, including the terminating '\n'.
 #define MSG_MAX_LEN 1024
@@ -58,6 +92,56 @@ static inline int recv_msg(msg_reader_t* r, char* out, size_t out_cap) {
     }
 }
 
+// ---- Raw bytes (binary payloads) over TCP ----
+// Typical pattern for mixing text and binary on one connection:
+//   sender:   send_msg(sock, "FILE %zu", size);  send_bytes(sock, data, size);
+//   receiver: recv_msg(&r, line, sizeof line);   parse size;  recv_bytes(&r, buf, size);
+// Always use recv_bytes (not plain recv) on a connection that has a msg_reader_t: recv_msg
+// may already have buffered the first bytes of the payload.
+
+// TCP: send exactly len raw bytes (no framing, no '\n' added). Handles partial sends.
+// Returns 0 on success, -1 on error.
+static inline int send_bytes(int sock, const void* buf, size_t len) {
+    const unsigned char* p = (const unsigned char*)buf;
+    msg_nosigpipe_(sock);
+    while (len > 0) {
+        // A closed peer returns EPIPE instead of killing the process with SIGPIPE
+        ssize_t n = send(sock, p, len, MSG_SEND_FLAGS_);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+// TCP: read exactly len raw bytes into buf. Bytes already buffered by recv_msg are consumed
+// first, so text messages and binary payloads can be interleaved on the same connection.
+// Blocks until all len bytes arrive. For large transfers, call repeatedly in chunks.
+// Returns 1 on success, 0 if the connection closed or errored before len bytes arrived
+// (treat 0 as a disconnect; buf contents are then unspecified).
+static inline int recv_bytes(msg_reader_t* r, void* buf, size_t len) {
+    unsigned char* p = (unsigned char*)buf;
+    size_t take = r->len < len ? r->len : len;
+    if (take > 0) {
+        memcpy(p, r->data, take);
+        r->len -= take;
+        memmove(r->data, r->data + take, r->len);
+        p += take;
+        len -= take;
+    }
+    while (len > 0) {
+        ssize_t n = recv(r->sock, p, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 1;
+}
+
 // Internal: formats fmt into buf and appends '\n'. Returns total length, or -1 if it doesn't fit.
 static inline int msg_format_(char* buf, size_t cap, const char* fmt, va_list ap) {
     int n = vsnprintf(buf, cap, fmt, ap);
@@ -77,19 +161,7 @@ static inline int send_msg(int sock, const char* fmt, ...) {
     int len = msg_format_(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (len < 0) return -1;
-    const char* p = buf;
-    size_t left = (size_t)len;
-    while (left > 0) {
-        // MSG_NOSIGNAL: a closed peer returns EPIPE instead of killing the process with SIGPIPE
-        ssize_t n = send(sock, p, left, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        p += n;
-        left -= (size_t)n;
-    }
-    return 0;
+    return send_bytes(sock, buf, (size_t)len);
 }
 
 // UDP: receive one datagram into out, with any trailing '\n' / '\r' removed.

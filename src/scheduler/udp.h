@@ -16,6 +16,12 @@ int get_discovery_socket(int port) {
         error("scheduler: setsockopt error");
         exit(1);
     }
+    #ifdef SO_REUSEPORT
+    if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) == -1) {
+        close(sock);
+        error("scheduler: setsockopt SO_REUSEPORT error");
+    }
+    #endif
     struct sockaddr_in saddr;
     memset(&saddr, 0, sizeof(saddr));
     saddr.sin_family = AF_INET;

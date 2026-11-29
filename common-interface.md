@@ -25,6 +25,8 @@ Nodes: `NODES` -> Scheduler sends `WORKERS <no of workers>`, then sends each wor
 
 ### Worker to Scheduler
 
+To send a job scheduler sends: `JOB <job_id> <bin_path> <cores> <ram> <time> <gpu> <username> <file_size>`. Then schedulers sends the file in MAX_MSG_LEN chunks until file_size.
+
 ### Scheduler to Worker
 
 Sending job: `JOB <job_id> <bin> <cores> <ram> <time> <gpu> <username>\n`
