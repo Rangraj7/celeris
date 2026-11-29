@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <time.h>
 
 typedef enum {
     WAITING,
@@ -20,15 +21,15 @@ typedef struct {
     char bin[1024];
     int cores, ram, time, prio, gpu;
     char user[256];
+    time_t queued_at;
     JobState state;
 } Job;
 
 typedef struct {
     pthread_mutex_t mut;
     Job* jobs;
-    int head;
-    int tail;
     int size;
+    int capacity;
     int max_id;
 } JobQueue;
 
@@ -36,10 +37,9 @@ JobQueue* queue;
 
 void init_queue() {
     queue = (JobQueue*)malloc(sizeof(JobQueue));
-    queue->head = 0;
-    queue->tail = 0;
-    queue->size = 1024;
-    queue->jobs = (Job*)malloc(queue->size * sizeof(Job));
+    queue->size = 0;
+    queue->capacity = 1024;
+    queue->jobs = (Job*)malloc(queue->capacity * sizeof(Job));
     queue->max_id = 0;
     pthread_mutex_init(&queue->mut, NULL);
 }
@@ -56,38 +56,26 @@ int get_next_job_id() {
 // -1 - queue full
 int add_job(Job job) {
     pthread_mutex_lock(&queue->mut);
-    if ((queue->tail + 1) % queue->size == queue->head) {
+    if (queue->size == queue->capacity) {
         pthread_mutex_unlock(&queue->mut);
         return -1;
     }
-    queue->jobs[queue->tail] = job;
-    queue->tail = (queue->tail + 1) % queue->size;
+    queue->jobs[queue->size++] = job;
     pthread_mutex_unlock(&queue->mut);
     return 0;
 }
 
-// {.state = INVALID} on empty queue
-Job fetch_job() {
-    pthread_mutex_lock(&queue->mut);
-    if (queue->head == queue->tail) {
-        pthread_mutex_unlock(&queue->mut);
-        Job tmp = {.state = INVALID};
-        return tmp;
+// must hold mutex while calling
+Job remove_job_at(int ind) {
+    Job res = queue->jobs[ind];
+    if (ind < queue->size - 1) {
+        memmove(&queue->jobs[ind], &queue->jobs[ind + 1], (queue->size - ind - 1) * sizeof(Job));
     }
-    Job res = queue->jobs[queue->head];
-    queue->head = (queue->head + 1) % queue->size;
-    pthread_mutex_unlock(&queue->mut);
+    queue->size--;
     return res;
 }
 
-Job peek_job() {
-    pthread_mutex_lock(&queue->mut);
-    if (queue->head == queue->tail) {
-        pthread_mutex_unlock(&queue->mut);
-        Job tmp = {.state = INVALID};
-        return tmp;
-    }
-    Job res = queue->jobs[queue->head];
-    pthread_mutex_unlock(&queue->mut);
-    return res;
+int get_priority(Job* job, time_t now) {
+    int prio = job->prio - ((now - job->queued_at) / 10);
+    return prio < 1 ? 1 : prio;
 }
