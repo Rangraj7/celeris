@@ -158,6 +158,7 @@ void* handle_connection(void* arg) {
                             .free_cores = cores,
                             .free_ram = ram,
                             .free_gpu = gpu,
+                            .jobs = 0,
                             .state = ALIVE
                         };
                         if (send_msg(conn_sock, "SCHEDULER %d", worker.id) < 0) {
@@ -259,8 +260,15 @@ void* handle_client(void* arg) {
                 wakeup_scheduler();
                 if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
             }
+        } else if (tok != NULL && !strcmp(tok, "NODES")) {
+            pthread_mutex_lock(&worker_vec_mut);
+            if (send_msg(conn_sock, "WORKERS %d", worker_vec->size) < 0) break;
+            for (int i = 0; i < worker_vec->size; i++) {
+                Worker *w = &worker_vec->workers[i];
+                state_to_str(w->state, buf);
+                if (send_msg(conn_sock, "%d %s %d %d %d %d", w->id, buf, w->cores, w->ram, w->gpu, w->jobs) < 0) break;
+            }
         }
-
     }
     close(conn_sock);
     printf("[SCHEDULER] Client %s disconnected.\n", user);
@@ -317,6 +325,7 @@ void run_fifo() {
         w->free_cores -= job->cores;
         w->free_ram -= job->ram;
         w->free_gpu -= job->gpu;
+        w->jobs++;
         int worker_sock = w->conn_sock;
         int worker_id = w->id;
         Job cur_job = remove_job_at(0);
@@ -366,6 +375,7 @@ void run_prio() {
         w->free_cores -= job.cores;
         w->free_ram -= job.ram;
         w->free_gpu -= job.gpu;
+        w->jobs++;
         int worker_sock = w->conn_sock;
         int worker_id = w->id;
         job.state = RUNNING;

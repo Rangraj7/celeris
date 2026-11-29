@@ -16,5 +16,18 @@ typedef struct {
     int free_cores;
     int free_ram;
     int free_gpu;
+    int jobs;
     WorkerState state;
 } Worker;
+
+void state_to_str(WorkerState state, char* buf) {
+    if (state == ALIVE) {
+        sprintf(buf, "ALIVE");
+    } else if (state == SUSPECTED) {
+        sprintf(buf, "SUSPECTED");
+    } else if (state == DEAD) {
+        sprintf(buf, "DEAD");
+    } else {
+        sprintf(buf, "DRAINING");
+    }
+}

@@ -21,6 +21,8 @@ Both client, worker send 1 message, then wait for scheduler's reply before sendi
 
 Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>\n` -> Scheduler return `JOB <id>\n` where id is the assigned job id or `QUEUE_FULL` when queue is full.
 
+Nodes: `NODES` -> Scheduler sends `WORKERS <no of workers>`, then sends each worker separately `<id> <status> <cores> <ram> <gpu> <jobs>`
+
 ### Worker to Scheduler
 
 ### Scheduler to Worker
