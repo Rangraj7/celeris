@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
-#include"msg.h" //updated receive and send funcs
+#include"../../include/msg.h" //updated receive and send funcs
 #include "worker.h"
-#include "utils.h"
+#include "../../include/utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +17,6 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
-
 
 static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
@@ -177,14 +176,21 @@ int main(int argc, char **argv) {
 
     log_line("WORKER", "Initialized (Cores: %d, RAM: %dMB, GPU: %d, Discovery UDP: %d)",ctx.cores, ctx.ram_mb, ctx.gpu, ctx.discovery_port);
 
+    bool registered_before = false;
     while(1){
         char scheduler_ip[64];
         int scheduler_port;
+
         //trying auto discovery first
-        if (discover_scheduler(&ctx,scheduler_ip,&scheduler_port) != 0) {
+        if (discover_scheduler(&ctx, scheduler_ip, &scheduler_port) != 0) {
             if (!ctx.has_fallback) {
                 log_line("WORKER","Discovery failed and no fallback was provided.");
-                return 1;
+                if (!registered_before) {
+                    return 1;
+                }
+                log_line("WORKER", "Retrying discovery in 1 second...");
+                sleep(1);
+                continue;
             }
             strcpy(scheduler_ip, ctx.fallback_ip);
             scheduler_port = ctx.fallback_port;
@@ -194,8 +200,15 @@ int main(int argc, char **argv) {
         //connect and receive worker ID
         if (connect_and_register(&ctx, scheduler_ip,scheduler_port, &ctx.reader) != 0) {
             log_line("WORKER", "Connection or registration failed.");
-            return 1;
+            if (!registered_before) {
+                return 1;
+            }
+            log_line("WORKER", "Retrying connection in 1 second...");
+            sleep(1);
+            continue;
         }
+        registered_before = true;
+        
         char tag[32];
         snprintf(tag, sizeof(tag), "WORKER %d", ctx.worker_id);
         log_line(tag, "Registered successfully. Waiting for jobs.");
