@@ -22,7 +22,7 @@ bool client__is_valid_username(const char* name) {
 
     size_t len = strlen(name);
 
-    if(len > CLIENT_USERNAME_MAX_LEN) {
+    if(len < 1 || len > CLIENT_USERNAME_MAX_LEN) {
         return false;
     }
 
@@ -38,7 +38,7 @@ bool client__is_valid_username(const char* name) {
 }
 
 static int _parse_port_str(const char* text, int* out_port) {
-    if(!text) { // rejects NULL pointers
+    if(!text || *text == '\0') { // rejects NULL pointers
         return -1;
     }
 
