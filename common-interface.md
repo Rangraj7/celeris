@@ -1,32 +1,68 @@
-Common utility functions in `utils.h`
+Common utility functions in `utils.h`, message helpers in `msg.h`.
 
-## Messages:
+All text messages are `\n`-terminated (handled by `send_msg()` / `recv_msg()`).
+Any binary or raw-byte payload immediately following a header is sent with `send_bytes()` and read with `recv_bytes()` (skip if size is `0`).
 
-Keep updating this list and follow it
+## Discovery (UDP)
 
-*For connecting*:
-Worker to Scheduler: `WORKER CON\n`
-Client to Scheduler: `CLIENT CON\n`
-Scheduler replies with: `SCHEDULER <ip> <port>\n`
+Worker to Scheduler: `WORKER CON`
+Client to Scheduler: `CLIENT CON`
+Scheduler replies: `SCHEDULER <ip> <port>`
 
-*All client messages*: `CLIENT <action> <data>\n`
-*All worker messages*: `WORKER <id> <action> <data>\n`
+## Handshake (TCP, first message only)
 
-*First client message*: `CLIENT USER <username>\n` -> Scheduler returns `SCHEDULER LOGIN\n`
-*First worker message*: `WORKER SETUP <cores> <ram> <gpu>\n` -> Scheduler returns `SCHEDULER <id>\n` which is the id of this worker
+Client to Scheduler: `CLIENT USER <username>` -> Scheduler replies: `SCHEDULER LOGIN`
+Worker to Scheduler: `WORKER SETUP <cores> <ram> <gpu>` -> Scheduler replies: `SCHEDULER <id>` where id is worker id assigned
 
-Both client, worker send 1 message, then wait for scheduler's reply before sending another message
+After the handshake, communication is asynchronous:
+- The scheduler may push `EVENT ...` to a client at any time (never in the middle of a multi-part reply).
+- The client must distinguish `EVENT ...` lines from command replies.
+- Workers do not wait for replies to `OUTPUT`, `DONE`, or `FAIL`.
 
-### Client to Scheduler:
+## Client to Scheduler
 
-Submit: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>\n` -> Scheduler return `JOB <id>\n` where id is the assigned job id or `QUEUE_FULL` when queue is full.
+- Submit:
+  - Request: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>`
+  - Reply: `JOB <job_id>` or `QUEUE_FULL`
 
-Nodes: `NODES` -> Scheduler sends `WORKERS <no of workers>`, then sends each worker separately `<id> <status> <free_core> <cores> <free_ram> <ram> <free_gpu> <gpu> <jobs>`
+- Nodes:
+  - Request: `NODES`
+  - Reply: `WORKERS <count>` followed by `<count>` no of lines:
+    `<id> <status> <free_cores> <cores> <free_ram> <ram> <free_gpu> <gpu> <jobs>`
 
-### Worker to Scheduler
+- Status:
+  - Request: `STATUS <job_id>`
+  - Reply: `STATUS <job_id> <state> <worker_id> <user> [<fail_reason>]`
+    (`<worker_id>` is `-1` if unassigned, displayed as `None`; `<fail_reason>` is present only if failed and may contain spaces)
+  - Error: `ERROR Job <job_id> not found`
 
-To send a job scheduler sends: `JOB <job_id> <bin_path> <cores> <ram> <time> <gpu> <username> <file_size>`. Then schedulers sends the file in MAX_MSG_LEN chunks until file_size.
+- Logs:
+  - Request: `LOGS <job_id>`
+  - Reply: `LOGS <job_id> <nbytes>` followed immediately by `<nbytes>` raw bytes (no raw bytes if `nbytes == 0`)
+  - Error: `ERROR Job <job_id> not found`
 
-### Scheduler to Worker
+## Scheduler to Client (Async)
 
-Sending job: `JOB <job_id> <bin> <cores> <ram> <time> <gpu> <username>\n`
+- Event:
+  - `EVENT <message>`
+  - Client prints `[Event] <message>` immediately, even while idle at `client>` or waiting for a reply.
+
+## Scheduler to Worker
+
+- Dispatch Job:
+  - `JOB <job_id> <bin_path> <cores> <ram> <time> <gpu> <username> <file_size>`
+  - Followed immediately by `<file_size>` raw bytes sent in chunks via `send_bytes()`.
+  - If `<file_size>` is `0` (e.g., bare PATH command like `ls`), no raw bytes follow and the worker runs `<bin_path>` directly via `execvp()`.
+
+## Worker to Scheduler
+
+- Output Chunk (sent roughly every 500 ms while running, plus final flush before `DONE`/`FAIL`):
+  - `OUTPUT <job_id> <nbytes>`
+  - Followed immediately by `<nbytes>` raw bytes via `send_bytes()`.
+
+- Job Completed (exit code 0):
+  - `DONE <job_id>`
+
+- Job Failed (non-zero exit, signal, timeout, etc.):
+  - `FAIL <job_id> <exit_code> <reason>`
+  - `<exit_code>` is the process exit code (or `-1` if killed by signal/timeout); `<reason>` is the rest of the line and may contain spaces.
