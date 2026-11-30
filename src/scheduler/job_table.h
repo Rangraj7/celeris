@@ -31,13 +31,14 @@ typedef struct {
     int worker_id; // -1 when not assigned
     int exit_code;
     int attempts;
+    int running_notified;
+    int pending_finish;
     char fail_reason[256];
     char *output; // sliding buffer keeping up to last 64 KB
     size_t output_len;
     size_t output_cap;
 } Job;
 
-// for sending job to worker
 typedef struct {
     int job_id;
     char bin[1024];
@@ -126,6 +127,8 @@ static inline Job *job_table_insert_locked(const Job *tmpl) {
     *j = *tmpl;
     j->job_id = (int)job_table->size + 1;
     j->worker_id = -1;
+    j->running_notified = 0;
+    j->pending_finish = 0;
     j->output = NULL;
     j->output_len = 0;
     j->output_cap = 0;
@@ -133,7 +136,6 @@ static inline Job *job_table_insert_locked(const Job *tmpl) {
     return j;
 }
 
-// Returns 0 on success, -1 if job_id does not exist.
 static inline int job_table_append_output(int job_id, const char *data, size_t len) {
     if (len == 0 || data == NULL) return 0;
     pthread_mutex_lock(&job_table->mut);
@@ -189,7 +191,6 @@ static inline int job_table_append_output(int job_id, const char *data, size_t l
     return 0;
 }
 
-// Returns 0 if found, -1 if not found.
 static inline int job_table_get_status(int job_id, JobStatus *out) {
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
@@ -209,7 +210,7 @@ static inline int job_table_get_status(int job_id, JobStatus *out) {
     return 0;
 }
 
-// Caller must free(*out_buf). Returns 0 if found, -1 if not found.
+// Caller must free(*out_buf).
 static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_len) {
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
@@ -235,13 +236,12 @@ static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_
     return 0;
 }
 
-// Returns 0 on transition, -1 if job not found or not currently RUNNING.
-static inline int job_table_finish_job(int job_id, JobState final_state, int exit_code,
-                                       const char *reason, JobDispatch *out_info,
-                                       int *out_worker_id) {
+static inline int job_table_finish_job(int job_id, int worker_id, JobState final_state,
+                                       int exit_code, const char *reason,
+                                       JobDispatch *out_info, int *out_defer_event) {
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
-    if (!j || j->state != RUNNING) {
+    if (!j || j->state != RUNNING || j->worker_id != worker_id) {
         pthread_mutex_unlock(&job_table->mut);
         return -1;
     }
@@ -253,7 +253,34 @@ static inline int job_table_finish_job(int job_id, JobState final_state, int exi
         j->fail_reason[0] = '\0';
     }
     if (out_info) *out_info = job_make_dispatch(j);
-    if (out_worker_id) *out_worker_id = j->worker_id;
+    if (!j->running_notified) {
+        j->pending_finish = 1;
+        if (out_defer_event) *out_defer_event = 1;
+    } else {
+        if (out_defer_event) *out_defer_event = 0;
+    }
     pthread_mutex_unlock(&job_table->mut);
     return 0;
+}
+
+// Returns 1 if a deferred completion/failure event should be sent now, 0 otherwise.
+static inline int job_table_mark_running_notified(int job_id, int worker_id,
+                                                  JobState *out_final_state,
+                                                  char *out_reason, size_t reason_cap) {
+    int flush = 0;
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (j && j->worker_id == worker_id) {
+        j->running_notified = 1;
+        if (j->pending_finish) {
+            j->pending_finish = 0;
+            flush = 1;
+            if (out_final_state) *out_final_state = j->state;
+            if (out_reason && reason_cap > 0) {
+                snprintf(out_reason, reason_cap, "%s", j->fail_reason);
+            }
+        }
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return flush;
 }
