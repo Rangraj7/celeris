@@ -22,10 +22,10 @@ INC_DIR   := include
 BUILD_DIR := build
 OBJ_DIR   := $(BUILD_DIR)/obj
 
-CFLAGS   ?= -std=c11 -Wall -Wextra -Wpedantic -O2
+CFLAGS   ?= -std=c11 -Wall -Wextra -Wpedantic -O2 -pthread
 CPPFLAGS += -MMD -MP
 LDFLAGS  ?=
-LDLIBS   ?=
+LDLIBS   ?= -lm
 
 ifeq ($(DEBUG),1)
   CFLAGS  += -g -O0 -fsanitize=address,undefined -fno-omit-frame-pointer

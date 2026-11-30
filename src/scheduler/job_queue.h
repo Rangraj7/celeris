@@ -54,25 +54,16 @@ static inline int submit_queued_job(const Job *tmpl, int *out_job_id) {
     return 0;
 }
 
-static inline void requeue_job_id(int job_id) {
-    pthread_mutex_lock(&queue->mut);
+// Must hold queue->mut while calling.
+// Intentionally bypasses JOB_QUEUE_LIMIT so rescued jobs are never dropped.
+static inline void requeue_job_id_locked(int job_id) {
     if (queue->size == queue->capacity) {
         int new_cap = queue->capacity * 2;
         int *tmp = (int *)realloc(queue->job_ids, (size_t)new_cap * sizeof(int));
-        if (!tmp) {
-            pthread_mutex_unlock(&queue->mut);
-            error("scheduler: realloc error");
-        }
+        if (!tmp) error("scheduler: realloc error");
         queue->job_ids = tmp;
         queue->capacity = new_cap;
     }
-    pthread_mutex_lock(&job_table->mut);
-    Job *j = job_table_get_locked(job_id);
-    if (j) {
-        j->state = QUEUED;
-        j->worker_id = -1;
-    }
-    pthread_mutex_unlock(&job_table->mut);
     int pos = queue->size;
     while (pos > 0 && queue->job_ids[pos - 1] > job_id) {
         pos--;
@@ -83,6 +74,21 @@ static inline void requeue_job_id(int job_id) {
     }
     queue->job_ids[pos] = job_id;
     queue->size++;
+}
+
+static inline void requeue_job_id(int job_id) {
+    pthread_mutex_lock(&queue->mut);
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (j) {
+        j->state = QUEUED;
+        j->worker_id = -1;
+        j->queued_at = time(NULL);
+        j->running_notified = 0;
+        j->pending_finish = 0;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    requeue_job_id_locked(job_id);
     pthread_mutex_unlock(&queue->mut);
 }
 
