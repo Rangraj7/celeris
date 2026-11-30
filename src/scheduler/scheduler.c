@@ -7,6 +7,7 @@
 #include <time.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <math.h>
 #include "utils.h"
 #include "./udp.h"
 #include "./tcp.h"
@@ -628,31 +629,26 @@ void notify_users_on_worker(int worker_id, const char *fmt, ...) {
 void rescue_worker_jobs(int worker_id) {
     pthread_mutex_lock(&queue->mut);
     pthread_mutex_lock(&job_table->mut);
-
     size_t max_n = job_table->size;
     RescuedJob *rescued = max_n > 0 ? malloc(max_n * sizeof(RescuedJob)) : NULL;
     char (*users)[256] = max_n > 0 ? malloc(max_n * sizeof(*users)) : NULL;
     size_t rescued_count = 0;
     size_t user_count = 0;
     int requeued_any = 0;
-
     if (rescued && users) {
         time_t now = time(NULL);
         for (size_t i = 0; i < job_table->size; i++) {
             Job *j = job_table->entries[i];
             if (j->state != RUNNING || j->worker_id != worker_id) continue;
-
             add_unique_user(users, &user_count, j->user);
             j->state = LOST;
             j->worker_id = -1;
             j->running_notified = 0;
             j->pending_finish = 0;
-
             RescuedJob *r = &rescued[rescued_count++];
             r->job_id = j->job_id;
             r->attempts = j->attempts;
             snprintf(r->user, sizeof(r->user), "%s", j->user);
-
             if (j->attempts >= MAX_JOB_ATTEMPTS) {
                 j->state = FAILED_PERMANENT;
                 snprintf(j->fail_reason, sizeof(j->fail_reason),
@@ -668,10 +664,8 @@ void rescue_worker_jobs(int worker_id) {
             }
         }
     }
-
     pthread_mutex_unlock(&job_table->mut);
     pthread_mutex_unlock(&queue->mut);
-
     for (size_t i = 0; i < user_count; i++) {
         send_to_user(users[i], "EVENT WARNING: Worker %d DEAD.", worker_id);
     }
@@ -706,19 +700,16 @@ void check_worker_heartbeats(void) {
         pthread_mutex_unlock(&worker_vec_mut);
         return;
     }
-
     int *suspected_ids = malloc(n * sizeof(int));
     int *dead_ids = malloc(n * sizeof(int));
     WorkerSock **dead_socks = malloc(n * sizeof(WorkerSock *));
     size_t suspected_count = 0;
     size_t dead_count = 0;
-
     if (suspected_ids && dead_ids && dead_socks) {
         double now = monotonic_now();
         for (size_t i = 0; i < n; i++) {
             Worker *w = &worker_vec->workers[i];
             if (w->state == DEAD) continue;
-
             double elapsed = now - w->last_heartbeat;
             if (elapsed >= HEARTBEAT_DEAD_SEC) {
                 w->state = DEAD;
@@ -741,13 +732,11 @@ void check_worker_heartbeats(void) {
         }
     }
     pthread_mutex_unlock(&worker_vec_mut);
-
     for (size_t i = 0; i < suspected_count; i++) {
         int wid = suspected_ids[i];
         log_line("SCHEDULER", "Worker %d ALIVE -> SUSPECTED (missed heartbeat)", wid);
         notify_users_on_worker(wid, "EVENT WARNING: Worker %d SUSPECTED (missed heartbeat).", wid);
     }
-
     for (size_t i = 0; i < dead_count; i++) {
         int wid = dead_ids[i];
         worker_sock_shutdown(dead_socks[i]);
@@ -755,10 +744,17 @@ void check_worker_heartbeats(void) {
         log_line("SCHEDULER", "Worker %d -> DEAD (3 missed heartbeats)", wid);
         rescue_worker_jobs(wid);
     }
-
     free(suspected_ids);
     free(dead_ids);
     free(dead_socks);
+}
+
+// 0 for a, 1 for b
+int choose_worker(Worker* a, Worker* b) {
+    if (fabs(a->cpu_load - b->cpu_load) < 1e-6) {
+        return !(a->jobs < b->jobs);
+    }
+    return !(a->cpu_load < b->cpu_load);
 }
 
 void run_fifo(void) {
@@ -776,14 +772,24 @@ void run_fifo(void) {
             pthread_mutex_unlock(&queue->mut);
             continue;
         }
+        Worker *chosen = NULL;
+        Worker *second = NULL;
         int worker_ind = -1;
         pthread_mutex_lock(&worker_vec_mut);
         for (size_t i = 0; i < worker_vec->size; i++) {
             Worker *w = &worker_vec->workers[i];
             if (w->state == ALIVE && w->sock != NULL &&
                 w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
-                worker_ind = (int)i;
-                break;
+                if (worker_ind == -1) {
+                    worker_ind = (int)i;
+                    chosen = w;
+                } else if (choose_worker(w, chosen) == 0) {
+                    worker_ind = (int)i;
+                    second = chosen;
+                    chosen = w;
+                } else if (second == NULL || choose_worker(w, second) == 0) {
+                    second = w;
+                }
             }
         }
         if (worker_ind == -1) {
@@ -791,6 +797,19 @@ void run_fifo(void) {
             pthread_mutex_unlock(&job_table->mut);
             pthread_mutex_unlock(&queue->mut);
             break;
+        }
+        char reason[256];
+        if (second) {
+            if (fabs(chosen->cpu_load - second->cpu_load) < 1e-6) {
+                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
+                         second->id, chosen->cpu_load, second->cpu_load, chosen->jobs, second->jobs);
+            } else {
+                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%",
+                         second->id, chosen->cpu_load, second->cpu_load);
+            }
+        } else {
+            snprintf(reason, sizeof(reason), "only qualifying worker: CPU %.1f%%, jobs %d",
+                     chosen->cpu_load, chosen->jobs);
         }
         Worker *w = &worker_vec->workers[worker_ind];
         w->free_cores -= job->cores;
@@ -810,7 +829,7 @@ void run_fifo(void) {
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
-        log_line("SCHEDULER", "Job %d -> Worker %d (FIFO)", dispatch.job_id, worker_id);
+        log_line("SCHEDULER", "Job %d -> Worker %d (FIFO, %s)", dispatch.job_id, worker_id, reason);
         log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
         send_job_to_worker(ws, worker_id, dispatch);
     }
@@ -829,6 +848,7 @@ void run_prio(void) {
         int best_prio = 4;
         int best_job_id = 0;
         int best_job_ind = -1, best_worker_ind = -1;
+        Worker *best_second = NULL;
         for (int i = 0; i < queue->size; i++) {
             Job *job = job_table_get_locked(queue->job_ids[i]);
             if (!job) continue;
@@ -839,18 +859,29 @@ void run_prio(void) {
                     continue;
                 }
             }
+            Worker *chosen = NULL;
+            Worker *second = NULL;
             int worker_ind = -1;
             for (size_t j = 0; j < worker_vec->size; j++) {
                 Worker *w = &worker_vec->workers[j];
                 if (w->state == ALIVE && w->sock != NULL &&
                     w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
-                    worker_ind = (int)j;
-                    break;
+                    if (worker_ind == -1) {
+                        worker_ind = (int)j;
+                        chosen = w;
+                    } else if (choose_worker(w, chosen) == 0) {
+                        worker_ind = (int)j;
+                        second = chosen;
+                        chosen = w;
+                    } else if (second == NULL || choose_worker(w, second) == 0) {
+                        second = w;
+                    }
                 }
             }
             if (worker_ind != -1) {
                 best_job_ind = i;
                 best_worker_ind = worker_ind;
+                best_second = second;
                 best_prio = prio;
                 best_job_id = job->job_id;
             }
@@ -862,6 +893,19 @@ void run_prio(void) {
             break;
         }
         Worker *w = &worker_vec->workers[best_worker_ind];
+        char reason[256];
+        if (best_second) {
+            if (fabs(w->cpu_load - best_second->cpu_load) < 1e-6) {
+                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
+                         best_second->id, w->cpu_load, best_second->cpu_load, w->jobs, best_second->jobs);
+            } else {
+                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%",
+                         best_second->id, w->cpu_load, best_second->cpu_load);
+            }
+        } else {
+            snprintf(reason, sizeof(reason), "only qualifying worker: CPU %.1f%%, jobs %d",
+                     w->cpu_load, w->jobs);
+        }
         int job_id = remove_job_id_at(best_job_ind);
         Job *job = job_table_get_locked(job_id);
         w->free_cores -= job->cores;
@@ -880,7 +924,8 @@ void run_prio(void) {
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
-        log_line("SCHEDULER", "Job %d -> Worker %d (PRIORITY, effective prio %d)", dispatch.job_id, worker_id, best_prio);
+        log_line("SCHEDULER", "Job %d -> Worker %d (PRIORITY, effective prio %d, %s)",
+                 dispatch.job_id, worker_id, best_prio, reason);
         log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
         send_job_to_worker(ws, worker_id, dispatch);
     }
