@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include"msg.h" //updated receive and send funcs
 #include "worker.h"
 #include "logger.h"
 
@@ -11,7 +12,12 @@
 #endif
 #include<errno.h>
 #include<limits.h>
-#include<stdint.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <signal.h>
+
 
 static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
@@ -44,7 +50,7 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     while (i < argc) {
         const char *flag = argv[i++];
         if (i >= argc) {
-            return -1;  /* Missing value after flag. */
+            return -1;  //missing value after flag
         }
 
         const char *value = argv[i++];
@@ -138,9 +144,41 @@ int main(int argc, char **argv) {
 
     clamp_hardware_limits(&ctx);
 
-    log_line("WORKER", "Initialized (Cores: %d, RAM: %dMB, GPU: %d, Discovery UDP: %d)",
-             ctx.cores, ctx.ram_mb, ctx.gpu, ctx.discovery_port);
+    log_line("WORKER", "Initialized (Cores: %d, RAM: %dMB, GPU: %d, Discovery UDP: %d)",ctx.cores, ctx.ram_mb, ctx.gpu, ctx.discovery_port);
 
-    /* Part 2 (UDP Discovery & Registration) will hook in here next */
-    return 0;
+    while(1){
+        char scheduler_ip[64];
+        int scheduler_port;
+        //trying auto discovery first
+        if (discover_scheduler(&ctx,scheduler_ip,&scheduler_port) != 0) {
+            if (!ctx.has_fallback) {
+                log_line("WORKER","Discovery failed and no fallback was provided.");
+                return 1;
+            }
+            strcpy(scheduler_ip, ctx.fallback_ip);
+            scheduler_port = ctx.fallback_port;
+            log_line("WORKER", "Discovery failed; using fallback %s:%d.",scheduler_ip, scheduler_port);
+        }
+
+        //connect and receive worker ID
+        if (connect_and_register(&ctx, scheduler_ip,scheduler_port, &ctx.reader) != 0) {
+            log_line("WORKER", "Connection or registration failed.");
+            return 1;
+        }
+        char tag[32];
+        snprintf(tag, sizeof(tag), "WORKER %d", ctx.worker_id);
+        log_line(tag, "Registered successfully. Waiting for jobs.");
+
+        //For this part, just print received instructions
+        char message[MSG_MAX_LEN];
+        while (recv_msg(&ctx.reader, message, sizeof(message)) == 1) {
+            log_line(tag, "Received: %s", message);
+        }
+        log_line(tag, "Disconnected. Searching for scheduler again.");
+
+        close(ctx.sched_fd);
+        ctx.sched_fd = -1;
+        ctx.worker_id = -1;
+    }
+    
 }
