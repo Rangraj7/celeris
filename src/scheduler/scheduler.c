@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "msg.h"
 #include <string.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
@@ -11,7 +12,13 @@
 #include "./tcp.h"
 #include "./worker.h"
 #include "./worker_vector.h"
+#include "./client.h"
+#include "./client_vector.h"
+#include "./job_table.h"
 #include "./job_queue.h"
+
+// lock order: queue->mut -> job_table->mut -> worker_vec_mut
+// client_vec_mut and socket mutexes are never held together with the above
 
 int disc_port = 9999;
 int port;
@@ -20,8 +27,10 @@ int disc_sock;
 int sock;
 pthread_t disc_thr, sched_thr;
 WorkerVector *worker_vec;
+ClientVector *client_vec;
+JobTable *job_table = NULL;
 JobQueue *queue = NULL;
-pthread_mutex_t worker_vec_mut, sched_mut;
+pthread_mutex_t worker_vec_mut, client_vec_mut, sched_mut;
 pthread_cond_t sched_cond;
 
 typedef struct {
@@ -31,8 +40,9 @@ typedef struct {
 } worker_args_t;
 
 typedef struct {
-    int conn_sock;
+    int client_id;
     char user[256];
+    ClientSock *sock;
     msg_reader_t reader;
 } client_args_t;
 
@@ -44,7 +54,8 @@ void* scheduler_thread(void* arg);
 void wakeup_scheduler(void);
 void run_fifo(void);
 void run_prio(void);
-void send_job_to_worker(WorkerSock *ws, int worker_id, Job job);
+void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
+void send_to_user(const char *user, const char *fmt, ...);
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
@@ -65,8 +76,11 @@ int main(int argc, char** argv) {
     disc_sock = get_discovery_socket(disc_port);
     sock = get_tcp_socket(port);
     worker_vec = new_worker_vector();
+    client_vec = new_client_vector();
+    init_job_table();
     init_queue();
     pthread_mutex_init(&worker_vec_mut, NULL);
+    pthread_mutex_init(&client_vec_mut, NULL);
     pthread_mutex_init(&sched_mut, NULL);
     pthread_cond_init(&sched_cond, NULL);
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
@@ -198,10 +212,26 @@ void* handle_connection(void* arg) {
         if (tok != NULL && !strcmp(tok, "USER")) {
             tok = strtok_r(NULL, " ", &sptr);
             if (tok != NULL) {
+                ClientSock *cs = client_sock_create(conn_sock);
+                if (!cs) {
+                    close(conn_sock);
+                    return NULL;
+                }
+                if (send_msg(conn_sock, "SCHEDULER LOGIN") < 0) {
+                    client_sock_close(cs);
+                    client_sock_release(cs);
+                    return NULL;
+                }
+                pthread_mutex_lock(&client_vec_mut);
+                client_sock_retain(cs);
+                int client_id = client_push_back(client_vec, tok, cs);
+                pthread_mutex_unlock(&client_vec_mut);
                 printf("[SCHEDULER] Client '%s' connected.\n", tok);
                 client_args_t* args = malloc(sizeof(client_args_t));
-                args->conn_sock = conn_sock;
-                strcpy(args->user, tok);
+                args->client_id = client_id;
+                args->sock = cs;
+                strncpy(args->user, tok, sizeof(args->user) - 1);
+                args->user[sizeof(args->user) - 1] = '\0';
                 args->reader = reader;
                 pthread_t thr;
                 pthread_create(&thr, NULL, handle_client, args);
@@ -250,33 +280,43 @@ void* handle_worker(void* arg) {
 
 void* handle_client(void* arg) {
     client_args_t* args = (client_args_t*)arg;
-    int conn_sock = args->conn_sock;
+    int client_id = args->client_id;
     char user[256];
     strcpy(user, args->user);
+    ClientSock *cs = args->sock;
     msg_reader_t reader = args->reader;
+    int conn_sock = reader.sock;
     free(args);
     char buf[MSG_MAX_LEN];
     char tmp[MSG_MAX_LEN];
-    if (send_msg(conn_sock, "SCHEDULER LOGIN") < 0) {
-        close(conn_sock);
-        return NULL;
-    }
     while (recv_msg(&reader, buf, sizeof(buf))) {
         strcpy(tmp, buf);
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "SUBMIT")) {
             Job job;
-            sscanf(buf, "SUBMIT %1023s %d %d %d %d %d", job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
+            memset(&job, 0, sizeof(job));
+            sscanf(buf, "SUBMIT %1023s %d %d %d %d %d",
+                   job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
             job.state = QUEUED;
             job.queued_at = time(NULL);
             strcpy(job.user, user);
-            if (add_job(&job) < 0) {
-                if (send_msg(conn_sock, "QUEUE_FULL") < 0) break;
+            int job_id = -1;
+            int added = submit_queued_job(&job, &job_id);
+            int err = 0;
+            pthread_mutex_lock(&cs->mut);
+            if (cs->closed || cs->fd < 0) {
+                err = 1;
+            } else if (added < 0) {
+                if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
             } else {
-                wakeup_scheduler();
-                if (send_msg(conn_sock, "JOB %d", job.job_id) < 0) break;
+                if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
             }
+            pthread_mutex_unlock(&cs->mut);
+            if (added == 0) {
+                wakeup_scheduler();
+            }
+            if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
             pthread_mutex_lock(&worker_vec_mut);
             size_t count = worker_vec->size;
@@ -286,15 +326,16 @@ void* handle_client(void* arg) {
             }
             pthread_mutex_unlock(&worker_vec_mut);
             int err = 0;
-            if (count > 0 && !snap) {
+            pthread_mutex_lock(&cs->mut);
+            if (cs->closed || cs->fd < 0 || (count > 0 && !snap)) {
                 err = 1;
-            } else if (send_msg(conn_sock, "WORKERS %d", (int)count) < 0) {
+            } else if (send_msg(cs->fd, "WORKERS %d", (int)count) < 0) {
                 err = 1;
             } else {
                 for (size_t i = 0; i < count; i++) {
                     Worker *w = &snap[i];
                     state_to_str(w->state, buf);
-                    if (send_msg(conn_sock, "%d %s %d %d %d %d %d %d %d",
+                    if (send_msg(cs->fd, "%d %s %d %d %d %d %d %d %d",
                                  w->id, buf, w->free_cores, w->cores,
                                  w->free_ram, w->ram, w->free_gpu, w->gpu, w->jobs) < 0) {
                         err = 1;
@@ -302,13 +343,46 @@ void* handle_client(void* arg) {
                     }
                 }
             }
+            pthread_mutex_unlock(&cs->mut);
             free(snap);
             if (err) break;
         }
     }
-    close(conn_sock);
+    pthread_mutex_lock(&client_vec_mut);
+    ClientSock *vec_cs = client_remove_by_id(client_vec, client_id);
+    pthread_mutex_unlock(&client_vec_mut);
+    shutdown(conn_sock, SHUT_RDWR);
+    client_sock_close(cs);
+    client_sock_release(vec_cs);
+    client_sock_release(cs);
     printf("[SCHEDULER] Client %s disconnected.\n", user);
     return NULL;
+}
+
+void send_to_user(const char *user, const char *fmt, ...) {
+    char msg[MSG_MAX_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (len < 0) return;
+    size_t count = 0;
+    pthread_mutex_lock(&client_vec_mut);
+    ClientSock **socks = client_get_user_socks(client_vec, user, &count);
+    pthread_mutex_unlock(&client_vec_mut);
+    if (!socks) return;
+    for (size_t i = 0; i < count; i++) {
+        ClientSock *cs = socks[i];
+        pthread_mutex_lock(&cs->mut);
+        if (!cs->closed && cs->fd >= 0) {
+            if (send_msg(cs->fd, "%s", msg) < 0) {
+                shutdown(cs->fd, SHUT_RDWR);
+            }
+        }
+        pthread_mutex_unlock(&cs->mut);
+        client_sock_release(cs);
+    }
+    free(socks);
 }
 
 void wakeup_scheduler(void) {
@@ -320,7 +394,6 @@ void wakeup_scheduler(void) {
 void* scheduler_thread(void* arg) {
     (void)arg;
     while (1) {
-        // wakes up at least once per second
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += 1;
@@ -343,7 +416,14 @@ void run_fifo(void) {
             pthread_mutex_unlock(&queue->mut);
             break;
         }
-        Job *job = &queue->jobs[0];
+        pthread_mutex_lock(&job_table->mut);
+        Job *job = job_table_get_locked(queue->job_ids[0]);
+        if (!job) {
+            remove_job_id_at(0);
+            pthread_mutex_unlock(&job_table->mut);
+            pthread_mutex_unlock(&queue->mut);
+            continue;
+        }
         int worker_ind = -1;
         pthread_mutex_lock(&worker_vec_mut);
         for (size_t i = 0; i < worker_vec->size; i++) {
@@ -356,6 +436,7 @@ void run_fifo(void) {
         }
         if (worker_ind == -1) {
             pthread_mutex_unlock(&worker_vec_mut);
+            pthread_mutex_unlock(&job_table->mut);
             pthread_mutex_unlock(&queue->mut);
             break;
         }
@@ -367,11 +448,14 @@ void run_fifo(void) {
         WorkerSock *ws = w->sock;
         worker_sock_retain(ws);
         int worker_id = w->id;
-        Job cur_job = remove_job_at(0);
-        cur_job.state = RUNNING;
+        remove_job_id_at(0);
+        job->state = RUNNING;
+        job->worker_id = worker_id;
+        JobDispatch dispatch = job_make_dispatch(job);
         pthread_mutex_unlock(&worker_vec_mut);
+        pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
-        send_job_to_worker(ws, worker_id, cur_job);
+        send_job_to_worker(ws, worker_id, dispatch);
     }
 }
 
@@ -382,6 +466,7 @@ void run_prio(void) {
             pthread_mutex_unlock(&queue->mut);
             break;
         }
+        pthread_mutex_lock(&job_table->mut);
         pthread_mutex_lock(&worker_vec_mut);
         time_t now = time(NULL);
         int best_prio = 4;
@@ -389,7 +474,8 @@ void run_prio(void) {
         int best_job_id = 0;
         int best_job_ind = -1, best_worker_ind = -1;
         for (int i = 0; i < queue->size; i++) {
-            Job *job = &queue->jobs[i];
+            Job *job = job_table_get_locked(queue->job_ids[i]);
+            if (!job) continue;
             int prio = get_priority(job, now);
             if (best_job_ind != -1) {
                 if (prio > best_prio) continue;
@@ -418,26 +504,31 @@ void run_prio(void) {
         }
         if (best_job_ind == -1) {
             pthread_mutex_unlock(&worker_vec_mut);
+            pthread_mutex_unlock(&job_table->mut);
             pthread_mutex_unlock(&queue->mut);
             break;
         }
         Worker *w = &worker_vec->workers[best_worker_ind];
-        Job job = remove_job_at(best_job_ind);
-        w->free_cores -= job.cores;
-        w->free_ram -= job.ram;
-        w->free_gpu -= job.gpu;
+        int job_id = remove_job_id_at(best_job_ind);
+        Job *job = job_table_get_locked(job_id);
+        w->free_cores -= job->cores;
+        w->free_ram -= job->ram;
+        w->free_gpu -= job->gpu;
         w->jobs++;
         WorkerSock *ws = w->sock;
         worker_sock_retain(ws);
         int worker_id = w->id;
-        job.state = RUNNING;
+        job->state = RUNNING;
+        job->worker_id = worker_id;
+        JobDispatch dispatch = job_make_dispatch(job);
         pthread_mutex_unlock(&worker_vec_mut);
+        pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
-        send_job_to_worker(ws, worker_id, job);
+        send_job_to_worker(ws, worker_id, dispatch);
     }
 }
 
-void worker_send_failure(int worker_id, Job job) {
+void worker_send_failure(int worker_id, JobDispatch job) {
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
@@ -450,12 +541,11 @@ void worker_send_failure(int worker_id, Job job) {
         }
     }
     pthread_mutex_unlock(&worker_vec_mut);
-    job.state = QUEUED;
-    requeue_job(job);
+    requeue_job_id(job.job_id);
     wakeup_scheduler();
 }
 
-void send_job_to_worker(WorkerSock *ws, int worker_id, Job job) {
+void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
     FILE* fp = NULL;
     size_t file_size = 0;
     struct stat st;

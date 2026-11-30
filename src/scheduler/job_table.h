@@ -1,0 +1,259 @@
+#pragma once
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+#include "utils.h"
+
+#define JOB_OUTPUT_MAX (64 * 1024)
+
+typedef enum {
+    WAITING,
+    QUEUED,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+    CANCELLED,
+    LOST,
+    FAILED_PERMANENT,
+    INVALID
+} JobState;
+
+typedef struct {
+    int job_id;
+    char bin[1024];
+    int cores, ram, time, prio, gpu;
+    char user[256];
+    time_t queued_at;
+    JobState state;
+    int worker_id; // -1 when not assigned
+    int exit_code;
+    int attempts;
+    char fail_reason[256];
+    char *output; // sliding buffer keeping up to last 64 KB
+    size_t output_len;
+    size_t output_cap;
+} Job;
+
+// for sending job to worker
+typedef struct {
+    int job_id;
+    char bin[1024];
+    int cores, ram, time, gpu;
+    char user[256];
+} JobDispatch;
+
+typedef struct {
+    int job_id;
+    JobState state;
+    int worker_id;
+    int exit_code;
+    char user[256];
+    char fail_reason[256];
+} JobStatus;
+
+typedef struct {
+    pthread_mutex_t mut;
+    Job **entries; // index = job_id - 1
+    size_t size;
+    size_t capacity;
+} JobTable;
+
+extern JobTable *job_table;
+
+static inline void job_state_to_str(JobState state, char *buf) {
+    switch (state) {
+        case WAITING:          sprintf(buf, "WAITING"); break;
+        case QUEUED:           sprintf(buf, "QUEUED"); break;
+        case RUNNING:          sprintf(buf, "RUNNING"); break;
+        case COMPLETED:        sprintf(buf, "COMPLETED"); break;
+        case FAILED:           sprintf(buf, "FAILED"); break;
+        case CANCELLED:        sprintf(buf, "CANCELLED"); break;
+        case LOST:             sprintf(buf, "LOST"); break;
+        case FAILED_PERMANENT: sprintf(buf, "FAILED_PERMANENT"); break;
+        default:               sprintf(buf, "INVALID"); break;
+    }
+}
+
+static inline int get_priority(const Job *job, time_t now) {
+    int prio = job->prio - (int)((now - job->queued_at) / 10);
+    return prio < 1 ? 1 : prio;
+}
+
+static inline JobDispatch job_make_dispatch(const Job *job) {
+    JobDispatch d;
+    d.job_id = job->job_id;
+    memcpy(d.bin, job->bin, sizeof(d.bin));
+    d.bin[sizeof(d.bin) - 1] = '\0';
+    d.cores = job->cores;
+    d.ram = job->ram;
+    d.time = job->time;
+    d.gpu = job->gpu;
+    memcpy(d.user, job->user, sizeof(d.user));
+    d.user[sizeof(d.user) - 1] = '\0';
+    return d;
+}
+
+static inline void init_job_table(void) {
+    job_table = (JobTable *)malloc(sizeof(JobTable));
+    if (!job_table) error("scheduler: malloc error");
+    job_table->size = 0;
+    job_table->capacity = 64;
+    job_table->entries = (Job **)malloc(job_table->capacity * sizeof(Job *));
+    if (!job_table->entries) error("scheduler: malloc error");
+    pthread_mutex_init(&job_table->mut, NULL);
+}
+
+// Must hold job_table->mut
+static inline Job *job_table_get_locked(int job_id) {
+    if (job_id <= 0 || (size_t)job_id > job_table->size) return NULL;
+    return job_table->entries[job_id - 1];
+}
+
+// Must hold job_table->mut
+static inline Job *job_table_insert_locked(const Job *tmpl) {
+    if (job_table->size == job_table->capacity) {
+        size_t new_cap = job_table->capacity * 2;
+        Job **tmp = (Job **)realloc(job_table->entries, new_cap * sizeof(Job *));
+        if (!tmp) error("scheduler: realloc error");
+        job_table->entries = tmp;
+        job_table->capacity = new_cap;
+    }
+    Job *j = (Job *)calloc(1, sizeof(Job));
+    if (!j) error("scheduler: calloc error");
+    *j = *tmpl;
+    j->job_id = (int)job_table->size + 1;
+    j->worker_id = -1;
+    j->output = NULL;
+    j->output_len = 0;
+    j->output_cap = 0;
+    job_table->entries[job_table->size++] = j;
+    return j;
+}
+
+// Returns 0 on success, -1 if job_id does not exist.
+static inline int job_table_append_output(int job_id, const char *data, size_t len) {
+    if (len == 0 || data == NULL) return 0;
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    if (len >= JOB_OUTPUT_MAX) {
+        if (j->output_cap < JOB_OUTPUT_MAX) {
+            char *tmp = (char *)realloc(j->output, JOB_OUTPUT_MAX);
+            if (!tmp) {
+                pthread_mutex_unlock(&job_table->mut);
+                error("scheduler: realloc error");
+            }
+            j->output = tmp;
+            j->output_cap = JOB_OUTPUT_MAX;
+        }
+        memcpy(j->output, data + (len - JOB_OUTPUT_MAX), JOB_OUTPUT_MAX);
+        j->output_len = JOB_OUTPUT_MAX;
+    } else if (j->output_len + len <= JOB_OUTPUT_MAX) {
+        size_t needed = j->output_len + len;
+        if (needed > j->output_cap) {
+            size_t new_cap = j->output_cap == 0 ? 4096 : j->output_cap;
+            while (new_cap < needed) new_cap *= 2;
+            if (new_cap > JOB_OUTPUT_MAX) new_cap = JOB_OUTPUT_MAX;
+            char *tmp = (char *)realloc(j->output, new_cap);
+            if (!tmp) {
+                pthread_mutex_unlock(&job_table->mut);
+                error("scheduler: realloc error");
+            }
+            j->output = tmp;
+            j->output_cap = new_cap;
+        }
+        memcpy(j->output + j->output_len, data, len);
+        j->output_len += len;
+    } else {
+        if (j->output_cap < JOB_OUTPUT_MAX) {
+            char *tmp = (char *)realloc(j->output, JOB_OUTPUT_MAX);
+            if (!tmp) {
+                pthread_mutex_unlock(&job_table->mut);
+                error("scheduler: realloc error");
+            }
+            j->output = tmp;
+            j->output_cap = JOB_OUTPUT_MAX;
+        }
+        size_t keep = JOB_OUTPUT_MAX - len;
+        memmove(j->output, j->output + (j->output_len - keep), keep);
+        memcpy(j->output + keep, data, len);
+        j->output_len = JOB_OUTPUT_MAX;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
+}
+
+// Returns 0 if found, -1 if not found.
+static inline int job_table_get_status(int job_id, JobStatus *out) {
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    out->job_id = j->job_id;
+    out->state = j->state;
+    out->worker_id = j->worker_id;
+    out->exit_code = j->exit_code;
+    memcpy(out->user, j->user, sizeof(out->user));
+    out->user[sizeof(out->user) - 1] = '\0';
+    memcpy(out->fail_reason, j->fail_reason, sizeof(out->fail_reason));
+    out->fail_reason[sizeof(out->fail_reason) - 1] = '\0';
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
+}
+
+// Caller must free(*out_buf). Returns 0 if found, -1 if not found.
+static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_len) {
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    if (j->output_len == 0) {
+        *out_buf = NULL;
+        *out_len = 0;
+    } else {
+        char *copy = (char *)malloc(j->output_len + 1);
+        if (!copy) {
+            pthread_mutex_unlock(&job_table->mut);
+            error("scheduler: malloc error");
+        }
+        memcpy(copy, j->output, j->output_len);
+        copy[j->output_len] = '\0';
+        *out_buf = copy;
+        *out_len = j->output_len;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
+}
+
+// Returns 0 on transition, -1 if job not found or not currently RUNNING.
+static inline int job_table_finish_job(int job_id, JobState final_state, int exit_code,
+                                       const char *reason, JobDispatch *out_info,
+                                       int *out_worker_id) {
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j || j->state != RUNNING) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    j->state = final_state;
+    j->exit_code = exit_code;
+    if (reason) {
+        snprintf(j->fail_reason, sizeof(j->fail_reason), "%s", reason);
+    } else {
+        j->fail_reason[0] = '\0';
+    }
+    if (out_info) *out_info = job_make_dispatch(j);
+    if (out_worker_id) *out_worker_id = j->worker_id;
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
+}
