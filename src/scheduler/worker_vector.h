@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdlib.h>
+#include "utils.h"
 #include "./worker.h"
 
 typedef struct {
@@ -9,24 +10,34 @@ typedef struct {
     Worker* workers;
 } WorkerVector;
 
-WorkerVector* new_worker_vector() {
+static inline WorkerVector* new_worker_vector(void) {
     WorkerVector *vec = (WorkerVector*)malloc(sizeof(WorkerVector));
+    if (!vec) error("scheduler: malloc error");
     vec->size = 0;
     vec->capacity = 1;
     vec->workers = (Worker*)malloc(sizeof(Worker));
+    if (!vec->workers) error("scheduler: malloc error");
     return vec;
 }
 
-void push_back(WorkerVector* vec, Worker worker) {
+static inline void push_back(WorkerVector* vec, Worker worker) {
     if (vec->size == vec->capacity) {
-        vec->capacity *= 2;
-        Worker *temp = (Worker*)realloc(vec->workers, sizeof(Worker) * vec->capacity);
+        size_t new_cap = vec->capacity * 2;
+        Worker *temp = (Worker*)realloc(vec->workers, sizeof(Worker) * new_cap);
+        if (!temp) error("scheduler: realloc error");
         vec->workers = temp;
+        vec->capacity = new_cap;
     }
     vec->workers[vec->size++] = worker;
 }
 
-void free_worker_vector(WorkerVector* vec) {
+static inline void free_worker_vector(WorkerVector* vec) {
+    for (size_t i = 0; i < vec->size; i++) {
+        if (vec->workers[i].sock) {
+            worker_sock_close(vec->workers[i].sock);
+            worker_sock_release(vec->workers[i].sock);
+        }
+    }
     free(vec->workers);
     free(vec);
 }

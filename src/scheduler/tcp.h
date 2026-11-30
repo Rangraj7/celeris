@@ -6,7 +6,7 @@
 #include <string.h>
 #include "utils.h"
 
-int get_tcp_socket(int port) {
+static inline int get_tcp_socket(int port) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
         error("scheduler: socket error");

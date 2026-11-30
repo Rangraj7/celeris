@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <string.h>
+#include "utils.h"
+
+#define JOB_QUEUE_LIMIT 1024
 
 typedef enum {
     WAITING,
@@ -34,49 +37,77 @@ typedef struct {
     int max_id;
 } JobQueue;
 
-JobQueue* queue;
+extern JobQueue* queue;
 
-void init_queue() {
+static inline void init_queue(void) {
     queue = (JobQueue*)malloc(sizeof(JobQueue));
+    if (!queue) error("scheduler: malloc error");
     queue->size = 0;
-    queue->capacity = 1024;
-    queue->jobs = (Job*)malloc(queue->capacity * sizeof(Job));
+    queue->capacity = JOB_QUEUE_LIMIT;
+    queue->jobs = (Job*)malloc((size_t)queue->capacity * sizeof(Job));
+    if (!queue->jobs) error("scheduler: malloc error");
     queue->max_id = 0;
     pthread_mutex_init(&queue->mut, NULL);
 }
 
-int get_next_job_id() {
-    int id;
+// Returns 0 on success, -1 if queue is full.
+static inline int add_job(Job *job) {
     pthread_mutex_lock(&queue->mut);
-    id = ++queue->max_id;
-    pthread_mutex_unlock(&queue->mut);
-    return id;
-}
-
-// 0 - successful add
-// -1 - queue full
-int add_job(Job job) {
-    pthread_mutex_lock(&queue->mut);
-    if (queue->size == queue->capacity) {
+    if (queue->size >= JOB_QUEUE_LIMIT) {
         pthread_mutex_unlock(&queue->mut);
         return -1;
     }
-    queue->jobs[queue->size++] = job;
+    if (queue->size == queue->capacity) {
+        int new_cap = queue->capacity * 2;
+        Job *tmp = (Job*)realloc(queue->jobs, (size_t)new_cap * sizeof(Job));
+        if (!tmp) {
+            pthread_mutex_unlock(&queue->mut);
+            error("scheduler: realloc error");
+        }
+        queue->jobs = tmp;
+        queue->capacity = new_cap;
+    }
+    job->job_id = ++queue->max_id;
+    queue->jobs[queue->size++] = *job;
     pthread_mutex_unlock(&queue->mut);
     return 0;
 }
 
-// must hold mutex while calling
-Job remove_job_at(int ind) {
+static inline void requeue_job(Job job) {
+    pthread_mutex_lock(&queue->mut);
+    if (queue->size == queue->capacity) {
+        int new_cap = queue->capacity * 2;
+        Job *tmp = (Job*)realloc(queue->jobs, (size_t)new_cap * sizeof(Job));
+        if (!tmp) {
+            pthread_mutex_unlock(&queue->mut);
+            error("scheduler: realloc error");
+        }
+        queue->jobs = tmp;
+        queue->capacity = new_cap;
+    }
+    int pos = queue->size;
+    while (pos > 0 && queue->jobs[pos - 1].job_id > job.job_id) {
+        pos--;
+    }
+    if (pos < queue->size) {
+        memmove(&queue->jobs[pos + 1], &queue->jobs[pos], (size_t)(queue->size - pos) * sizeof(Job));
+    }
+    queue->jobs[pos] = job;
+    queue->size++;
+    pthread_mutex_unlock(&queue->mut);
+}
+
+// Must hold queue->mut while calling.
+static inline Job remove_job_at(int ind) {
     Job res = queue->jobs[ind];
     if (ind < queue->size - 1) {
-        memmove(&queue->jobs[ind], &queue->jobs[ind + 1], (queue->size - ind - 1) * sizeof(Job));
+        memmove(&queue->jobs[ind], &queue->jobs[ind + 1], (size_t)(queue->size - ind - 1) * sizeof(Job));
     }
     queue->size--;
     return res;
 }
 
-int get_priority(Job* job, time_t now) {
-    int prio = job->prio - ((now - job->queued_at) / 10);
+static inline int get_priority(Job* job, time_t now) {
+    int prio = job->prio - (int)((now - job->queued_at) / 10);
     return prio < 1 ? 1 : prio;
 }
