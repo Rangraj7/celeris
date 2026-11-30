@@ -364,15 +364,39 @@ void* handle_worker(void* arg) {
                     wakeup_scheduler();
                 }
             }
+        } else if (tok != NULL && !strcmp(tok, "DRAIN")) {
+            int changed = 0;
+            char prev_state[32];
+            pthread_mutex_lock(&worker_vec_mut);
+            for (size_t i = 0; i < worker_vec->size; i++) {
+                if (worker_vec->workers[i].id == worker_id) {
+                    Worker *w = &worker_vec->workers[i];
+                    if (w->state != DEAD && w->state != DRAINING) {
+                        state_to_str(w->state, prev_state);
+                        w->state = DRAINING;
+                        w->last_heartbeat = monotonic_now();
+                        w->missed_heartbeats = 0;
+                        changed = 1;
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&worker_vec_mut);
+            if (changed) {
+                log_line("SCHEDULER", "Worker %d %s -> DRAINING (drain requested)", worker_id, prev_state);
+            }
         }
     }
     WorkerSock *vec_ws = NULL;
     int became_dead = 0;
+    int drained_cleanly = 0;
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
             Worker *w = &worker_vec->workers[i];
-            if (w->state != DEAD) {
+            if (w->state == DRAINING && w->jobs == 0) {
+                drained_cleanly = 1;
+            } else if (w->state != DEAD) {
                 w->state = DEAD;
                 w->jobs = 0;
                 w->free_cores = w->cores;
@@ -390,7 +414,9 @@ void* handle_worker(void* arg) {
     worker_sock_close(ws);
     worker_sock_release(vec_ws);
     worker_sock_release(ws);
-    if (became_dead) {
+    if (drained_cleanly) {
+        log_line("SCHEDULER", "Worker %d DRAINING -> exited gracefully (drain complete)", worker_id);
+    } else if (became_dead) {
         log_line("SCHEDULER", "Worker %d -> DEAD (disconnected)", worker_id);
         rescue_worker_jobs(worker_id);
     }
@@ -441,15 +467,20 @@ void* handle_client(void* arg) {
             if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
             pthread_mutex_lock(&worker_vec_mut);
-            size_t count = worker_vec->size;
-            Worker *snap = count > 0 ? malloc(count * sizeof(Worker)) : NULL;
+            size_t total = worker_vec->size;
+            Worker *snap = total > 0 ? malloc(total * sizeof(Worker)) : NULL;
+            size_t count = 0;
             if (snap) {
-                memcpy(snap, worker_vec->workers, count * sizeof(Worker));
+                for (size_t i = 0; i < total; i++) {
+                    Worker *w = &worker_vec->workers[i];
+                    if (w->state == DRAINING && w->sock == NULL) continue;
+                    snap[count++] = *w;
+                }
             }
             pthread_mutex_unlock(&worker_vec_mut);
             int err = 0;
             pthread_mutex_lock(&cs->mut);
-            if (cs->closed || cs->fd < 0 || (count > 0 && !snap)) {
+            if (cs->closed || cs->fd < 0 || (total > 0 && !snap)) {
                 err = 1;
             } else if (send_msg(cs->fd, "WORKERS %d", (int)count) < 0) {
                 err = 1;
@@ -709,7 +740,7 @@ void check_worker_heartbeats(void) {
         double now = monotonic_now();
         for (size_t i = 0; i < n; i++) {
             Worker *w = &worker_vec->workers[i];
-            if (w->state == DEAD) continue;
+            if (w->state == DEAD || w->sock == NULL) continue;
             double elapsed = now - w->last_heartbeat;
             if (elapsed >= HEARTBEAT_DEAD_SEC) {
                 w->state = DEAD;

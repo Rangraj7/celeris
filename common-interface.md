@@ -83,3 +83,6 @@ After the handshake, communication is asynchronous:
 - Job Failed (non-zero exit, signal, timeout, etc.):
   - `FAIL <job_id> <exit_code> <reason>`
   - `<exit_code>` is the process exit code (or `-1` if killed by signal/timeout); `<reason>` is the rest of the line and may contain spaces.
+
+- Drain
+  - `DRAIN`
