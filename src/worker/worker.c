@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include"msg.h" //updated receive and send funcs
 #include "worker.h"
-#include "logger.h"
+#include "utils.h"
 
 #include <stdio.h>
 #include <stdlib.h>
