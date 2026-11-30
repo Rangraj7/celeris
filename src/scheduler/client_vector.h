@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "utils.h"
@@ -33,8 +34,7 @@ static inline int client_push_back(ClientVector* vec, const char* user, ClientSo
     }
     Client c;
     c.id = ++vec->next_id;
-    strncpy(c.user, user, sizeof(c.user) - 1);
-    c.user[sizeof(c.user) - 1] = '\0';
+    snprintf(c.user, sizeof(c.user), "%s", user);
     c.sock = sock;
     vec->clients[vec->size++] = c;
     return c.id;
