@@ -8,6 +8,7 @@
 #include "utils.h"
 
 #define JOB_OUTPUT_MAX (64 * 1024)
+#define MAX_JOB_ATTEMPTS 3
 
 typedef enum {
     WAITING,
@@ -43,6 +44,7 @@ typedef struct {
     int job_id;
     char bin[1024];
     int cores, ram, time, gpu;
+    int attempt;
     char user[256];
 } JobDispatch;
 
@@ -92,6 +94,7 @@ static inline JobDispatch job_make_dispatch(const Job *job) {
     d.ram = job->ram;
     d.time = job->time;
     d.gpu = job->gpu;
+    d.attempt = job->attempts;
     memcpy(d.user, job->user, sizeof(d.user));
     d.user[sizeof(d.user) - 1] = '\0';
     return d;
@@ -263,14 +266,28 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
     return 0;
 }
 
+// Returns 1 if this (worker_id, attempt) is still active (or awaiting deferred finish),
+// 0 if the job was already rescued/requeued/failed-permanent.
+static inline int job_table_should_notify_running(int job_id, int worker_id, int attempt) {
+    int ok = 0;
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (j && j->worker_id == worker_id && j->attempts == attempt &&
+        (j->state == RUNNING || j->pending_finish)) {
+        ok = 1;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return ok;
+}
+
 // Returns 1 if a deferred completion/failure event should be sent now, 0 otherwise.
-static inline int job_table_mark_running_notified(int job_id, int worker_id,
+static inline int job_table_mark_running_notified(int job_id, int worker_id, int attempt,
                                                   JobState *out_final_state,
                                                   char *out_reason, size_t reason_cap) {
     int flush = 0;
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
-    if (j && j->worker_id == worker_id) {
+    if (j && j->worker_id == worker_id && j->attempts == attempt) {
         j->running_notified = 1;
         if (j->pending_finish) {
             j->pending_finish = 0;

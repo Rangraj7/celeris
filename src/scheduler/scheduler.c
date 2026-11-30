@@ -20,12 +20,18 @@
 // lock order: queue->mut -> job_table->mut -> worker_vec_mut
 // client_vec_mut and socket mutexes are never held together with the above
 
+#define HEARTBEAT_INTERVAL_SEC 2.0
+#define HEARTBEAT_GRACE_SEC    0.5
+#define HEARTBEAT_SUSPECT_SEC  (HEARTBEAT_INTERVAL_SEC + HEARTBEAT_GRACE_SEC)
+#define HEARTBEAT_DEAD_MISSES  3
+#define HEARTBEAT_DEAD_SEC     (HEARTBEAT_INTERVAL_SEC * HEARTBEAT_DEAD_MISSES + HEARTBEAT_GRACE_SEC)
+
 int disc_port = 9999;
 int port;
 int algo; // 0 = fifo, 1 = priority
 int disc_sock;
 int sock;
-pthread_t disc_thr, sched_thr;
+pthread_t disc_thr, sched_thr, hb_thr;
 WorkerVector *worker_vec;
 ClientVector *client_vec;
 JobTable *job_table = NULL;
@@ -46,17 +52,34 @@ typedef struct {
     msg_reader_t reader;
 } client_args_t;
 
+typedef struct {
+    int job_id;
+    int attempts;
+    int perm_failed;
+    char user[256];
+} RescuedJob;
+
 void* discovery_thread(void* arg);
 void* handle_connection(void* arg);
 void* handle_worker(void* arg);
 void* handle_client(void* arg);
 void* scheduler_thread(void* arg);
+void* heartbeat_thread(void* arg);
 void wakeup_scheduler(void);
 void run_fifo(void);
 void run_prio(void);
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
 void send_to_user(const char *user, const char *fmt, ...);
 void release_worker_resources(int worker_id, JobDispatch job);
+void check_worker_heartbeats(void);
+void rescue_worker_jobs(int worker_id);
+void notify_users_on_worker(int worker_id, const char *fmt, ...);
+
+static double monotonic_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
@@ -86,8 +109,10 @@ int main(int argc, char** argv) {
     pthread_cond_init(&sched_cond, NULL);
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
     pthread_create(&sched_thr, NULL, scheduler_thread, NULL);
+    pthread_create(&hb_thr, NULL, heartbeat_thread, NULL);
     pthread_detach(disc_thr);
     pthread_detach(sched_thr);
+    pthread_detach(hb_thr);
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo == 0 ? "FIFO" : "PRIORITY");
     log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
     log_line("SCHEDULER", "Listening for incoming connections...");
@@ -181,6 +206,9 @@ void* handle_connection(void* arg) {
                             .free_ram = ram,
                             .free_gpu = gpu,
                             .jobs = 0,
+                            .cpu_load = 0.0,
+                            .missed_heartbeats = 0,
+                            .last_heartbeat = monotonic_now(),
                             .state = ALIVE,
                             .sock = ws
                         };
@@ -257,7 +285,36 @@ void* handle_worker(void* arg) {
         strcpy(tmp, buf);
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
-        if (tok != NULL && !strcmp(tok, "OUTPUT")) {
+        if (tok != NULL && !strcmp(tok, "HEARTBEAT")) {
+            double cpu_load = 0.0;
+            int reported_jobs = 0;
+            if (sscanf(buf, "HEARTBEAT %lf %d", &cpu_load, &reported_jobs) >= 1) {
+                if (cpu_load < 0.0) cpu_load = 0.0;
+                if (cpu_load > 100.0) cpu_load = 100.0;
+                int recovered = 0;
+                pthread_mutex_lock(&worker_vec_mut);
+                for (size_t i = 0; i < worker_vec->size; i++) {
+                    if (worker_vec->workers[i].id == worker_id) {
+                        Worker *w = &worker_vec->workers[i];
+                        if (w->state != DEAD) {
+                            w->last_heartbeat = monotonic_now();
+                            w->missed_heartbeats = 0;
+                            w->cpu_load = cpu_load;
+                            if (w->state == SUSPECTED) {
+                                w->state = ALIVE;
+                                recovered = 1;
+                            }
+                        }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&worker_vec_mut);
+                if (recovered) {
+                    log_line("SCHEDULER", "Worker %d SUSPECTED -> ALIVE (heartbeat received)", worker_id);
+                }
+                wakeup_scheduler();
+            }
+        } else if (tok != NULL && !strcmp(tok, "OUTPUT")) {
             int job_id;
             size_t nbytes;
             if (sscanf(buf, "OUTPUT %d %zu", &job_id, &nbytes) == 2) {
@@ -313,12 +370,17 @@ void* handle_worker(void* arg) {
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
-            if (worker_vec->workers[i].state != DEAD) {
-                worker_vec->workers[i].state = DEAD;
+            Worker *w = &worker_vec->workers[i];
+            if (w->state != DEAD) {
+                w->state = DEAD;
+                w->jobs = 0;
+                w->free_cores = w->cores;
+                w->free_ram = w->ram;
+                w->free_gpu = w->gpu;
                 became_dead = 1;
             }
-            vec_ws = worker_vec->workers[i].sock;
-            worker_vec->workers[i].sock = NULL;
+            vec_ws = w->sock;
+            w->sock = NULL;
             break;
         }
     }
@@ -329,6 +391,7 @@ void* handle_worker(void* arg) {
     worker_sock_release(ws);
     if (became_dead) {
         log_line("SCHEDULER", "Worker %d -> DEAD (disconnected)", worker_id);
+        rescue_worker_jobs(worker_id);
     }
     return NULL;
 }
@@ -418,7 +481,7 @@ void* handle_client(void* arg) {
                 } else {
                     char state_str[32];
                     job_state_to_str(st.state, state_str);
-                    if (st.state == FAILED && st.fail_reason[0] != '\0') {
+                    if ((st.state == FAILED || st.state == FAILED_PERMANENT) && st.fail_reason[0] != '\0') {
                         if (send_msg(cs->fd, "STATUS %d %s %d %s %s",
                                      st.job_id, state_str, st.worker_id, st.user, st.fail_reason) < 0) err = 1;
                     } else {
@@ -515,6 +578,189 @@ void* scheduler_thread(void* arg) {
     return NULL;
 }
 
+void* heartbeat_thread(void* arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L }; // check every 500ms
+    while (1) {
+        nanosleep(&ts, NULL);
+        check_worker_heartbeats();
+    }
+    return NULL;
+}
+
+static int add_unique_user(char (*users)[256], size_t *count, const char *user) {
+    for (size_t i = 0; i < *count; i++) {
+        if (!strcmp(users[i], user)) return 0;
+    }
+    snprintf(users[*count], 256, "%s", user);
+    (*count)++;
+    return 1;
+}
+
+void notify_users_on_worker(int worker_id, const char *fmt, ...) {
+    char msg[MSG_MAX_LEN];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (len < 0) return;
+
+    pthread_mutex_lock(&job_table->mut);
+    size_t max_u = job_table->size;
+    char (*users)[256] = max_u > 0 ? malloc(max_u * sizeof(*users)) : NULL;
+    size_t user_count = 0;
+    if (users) {
+        for (size_t i = 0; i < job_table->size; i++) {
+            Job *j = job_table->entries[i];
+            if (j->state == RUNNING && j->worker_id == worker_id) {
+                add_unique_user(users, &user_count, j->user);
+            }
+        }
+    }
+    pthread_mutex_unlock(&job_table->mut);
+
+    for (size_t i = 0; i < user_count; i++) {
+        send_to_user(users[i], "%s", msg);
+    }
+    free(users);
+}
+
+void rescue_worker_jobs(int worker_id) {
+    pthread_mutex_lock(&queue->mut);
+    pthread_mutex_lock(&job_table->mut);
+
+    size_t max_n = job_table->size;
+    RescuedJob *rescued = max_n > 0 ? malloc(max_n * sizeof(RescuedJob)) : NULL;
+    char (*users)[256] = max_n > 0 ? malloc(max_n * sizeof(*users)) : NULL;
+    size_t rescued_count = 0;
+    size_t user_count = 0;
+    int requeued_any = 0;
+
+    if (rescued && users) {
+        time_t now = time(NULL);
+        for (size_t i = 0; i < job_table->size; i++) {
+            Job *j = job_table->entries[i];
+            if (j->state != RUNNING || j->worker_id != worker_id) continue;
+
+            add_unique_user(users, &user_count, j->user);
+            j->state = LOST;
+            j->worker_id = -1;
+            j->running_notified = 0;
+            j->pending_finish = 0;
+
+            RescuedJob *r = &rescued[rescued_count++];
+            r->job_id = j->job_id;
+            r->attempts = j->attempts;
+            snprintf(r->user, sizeof(r->user), "%s", j->user);
+
+            if (j->attempts >= MAX_JOB_ATTEMPTS) {
+                j->state = FAILED_PERMANENT;
+                snprintf(j->fail_reason, sizeof(j->fail_reason),
+                         "Worker %d died; exceeded retry limit (%d attempts)",
+                         worker_id, MAX_JOB_ATTEMPTS);
+                r->perm_failed = 1;
+            } else {
+                j->state = QUEUED;
+                j->queued_at = now;
+                requeue_job_id_locked(j->job_id);
+                r->perm_failed = 0;
+                requeued_any = 1;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&job_table->mut);
+    pthread_mutex_unlock(&queue->mut);
+
+    for (size_t i = 0; i < user_count; i++) {
+        send_to_user(users[i], "EVENT WARNING: Worker %d DEAD.", worker_id);
+    }
+    for (size_t i = 0; i < rescued_count; i++) {
+        if (rescued[i].perm_failed) {
+            log_line("SCHEDULER", "Job %d RUNNING -> LOST -> FAILED_PERMANENT (exceeded %d attempts)",
+                     rescued[i].job_id, MAX_JOB_ATTEMPTS);
+            send_to_user(rescued[i].user,
+                         "EVENT Job %d FAILED_PERMANENT (exceeded %d retry attempts).",
+                         rescued[i].job_id, MAX_JOB_ATTEMPTS);
+        } else {
+            log_line("SCHEDULER", "Job %d RUNNING -> LOST -> QUEUED (attempt %d)",
+                     rescued[i].job_id, rescued[i].attempts);
+            send_to_user(rescued[i].user,
+                         "EVENT Job %d (attempt %d) moved back to QUEUED.",
+                         rescued[i].job_id, rescued[i].attempts);
+        }
+    }
+
+    free(rescued);
+    free(users);
+
+    if (requeued_any) {
+        wakeup_scheduler();
+    }
+}
+
+void check_worker_heartbeats(void) {
+    pthread_mutex_lock(&worker_vec_mut);
+    size_t n = worker_vec->size;
+    if (n == 0) {
+        pthread_mutex_unlock(&worker_vec_mut);
+        return;
+    }
+
+    int *suspected_ids = malloc(n * sizeof(int));
+    int *dead_ids = malloc(n * sizeof(int));
+    WorkerSock **dead_socks = malloc(n * sizeof(WorkerSock *));
+    size_t suspected_count = 0;
+    size_t dead_count = 0;
+
+    if (suspected_ids && dead_ids && dead_socks) {
+        double now = monotonic_now();
+        for (size_t i = 0; i < n; i++) {
+            Worker *w = &worker_vec->workers[i];
+            if (w->state == DEAD) continue;
+
+            double elapsed = now - w->last_heartbeat;
+            if (elapsed >= HEARTBEAT_DEAD_SEC) {
+                w->state = DEAD;
+                w->missed_heartbeats = HEARTBEAT_DEAD_MISSES;
+                w->jobs = 0;
+                w->free_cores = w->cores;
+                w->free_ram = w->ram;
+                w->free_gpu = w->gpu;
+                dead_ids[dead_count] = w->id;
+                dead_socks[dead_count] = w->sock;
+                if (w->sock) worker_sock_retain(w->sock);
+                dead_count++;
+            } else if (elapsed >= HEARTBEAT_SUSPECT_SEC) {
+                w->missed_heartbeats = 1 + (int)((elapsed - HEARTBEAT_SUSPECT_SEC) / HEARTBEAT_INTERVAL_SEC);
+                if (w->state == ALIVE) {
+                    w->state = SUSPECTED;
+                    suspected_ids[suspected_count++] = w->id;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&worker_vec_mut);
+
+    for (size_t i = 0; i < suspected_count; i++) {
+        int wid = suspected_ids[i];
+        log_line("SCHEDULER", "Worker %d ALIVE -> SUSPECTED (missed heartbeat)", wid);
+        notify_users_on_worker(wid, "EVENT WARNING: Worker %d SUSPECTED (missed heartbeat).", wid);
+    }
+
+    for (size_t i = 0; i < dead_count; i++) {
+        int wid = dead_ids[i];
+        worker_sock_shutdown(dead_socks[i]);
+        worker_sock_release(dead_socks[i]);
+        log_line("SCHEDULER", "Worker %d -> DEAD (3 missed heartbeats)", wid);
+        rescue_worker_jobs(wid);
+    }
+
+    free(suspected_ids);
+    free(dead_ids);
+    free(dead_socks);
+}
+
 void run_fifo(void) {
     while (1) {
         pthread_mutex_lock(&queue->mut);
@@ -557,6 +803,7 @@ void run_fifo(void) {
         remove_job_id_at(0);
         job->state = RUNNING;
         job->worker_id = worker_id;
+        job->attempts++;
         job->running_notified = 0;
         job->pending_finish = 0;
         JobDispatch dispatch = job_make_dispatch(job);
@@ -580,7 +827,6 @@ void run_prio(void) {
         pthread_mutex_lock(&worker_vec_mut);
         time_t now = time(NULL);
         int best_prio = 4;
-        time_t best_queued_at = 0;
         int best_job_id = 0;
         int best_job_ind = -1, best_worker_ind = -1;
         for (int i = 0; i < queue->size; i++) {
@@ -589,9 +835,7 @@ void run_prio(void) {
             int prio = get_priority(job, now);
             if (best_job_ind != -1) {
                 if (prio > best_prio) continue;
-                if (prio == best_prio &&
-                    (job->queued_at > best_queued_at ||
-                     (job->queued_at == best_queued_at && job->job_id >= best_job_id))) {
+                if (prio == best_prio && job->job_id >= best_job_id) {
                     continue;
                 }
             }
@@ -608,7 +852,6 @@ void run_prio(void) {
                 best_job_ind = i;
                 best_worker_ind = worker_ind;
                 best_prio = prio;
-                best_queued_at = job->queued_at;
                 best_job_id = job->job_id;
             }
         }
@@ -630,6 +873,7 @@ void run_prio(void) {
         int worker_id = w->id;
         job->state = RUNNING;
         job->worker_id = worker_id;
+        job->attempts++;
         job->running_notified = 0;
         job->pending_finish = 0;
         JobDispatch dispatch = job_make_dispatch(job);
@@ -643,28 +887,33 @@ void run_prio(void) {
 }
 
 void worker_send_failure(int worker_id, JobDispatch job) {
+    (void)job;
     int became_dead = 0;
+    WorkerSock *ws = NULL;
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
-            if (worker_vec->workers[i].state != DEAD) {
-                worker_vec->workers[i].state = DEAD;
+            Worker *w = &worker_vec->workers[i];
+            if (w->state != DEAD) {
+                w->state = DEAD;
+                w->jobs = 0;
+                w->free_cores = w->cores;
+                w->free_ram = w->ram;
+                w->free_gpu = w->gpu;
+                ws = w->sock;
+                if (ws) worker_sock_retain(ws);
                 became_dead = 1;
             }
-            worker_vec->workers[i].jobs--;
-            worker_vec->workers[i].free_cores += job.cores;
-            worker_vec->workers[i].free_ram += job.ram;
-            worker_vec->workers[i].free_gpu += job.gpu;
             break;
         }
     }
     pthread_mutex_unlock(&worker_vec_mut);
     if (became_dead) {
+        worker_sock_shutdown(ws);
+        worker_sock_release(ws);
         log_line("SCHEDULER", "Worker %d -> DEAD (send failed)", worker_id);
+        rescue_worker_jobs(worker_id);
     }
-    requeue_job_id(job.job_id);
-    log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (requeued after Worker %d send failure)", job.job_id, worker_id);
-    wakeup_scheduler();
 }
 
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
@@ -705,11 +954,18 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
     worker_sock_release(ws);
     if (failed) {
         worker_send_failure(worker_id, job);
-    } else {
-        send_to_user(job.user, "EVENT Job %d RUNNING on Worker %d.", job.job_id, worker_id);
+    } else if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
+        if (job.attempt > 1) {
+            send_to_user(job.user, "EVENT Job %d (attempt %d) RUNNING on Worker %d.",
+                         job.job_id, job.attempt, worker_id);
+        } else {
+            send_to_user(job.user, "EVENT Job %d RUNNING on Worker %d.",
+                         job.job_id, worker_id);
+        }
         JobState final_state;
         char reason[256];
-        if (job_table_mark_running_notified(job.job_id, worker_id, &final_state, reason, sizeof(reason))) {
+        if (job_table_mark_running_notified(job.job_id, worker_id, job.attempt,
+                                            &final_state, reason, sizeof(reason))) {
             if (final_state == COMPLETED) {
                 send_to_user(job.user, "EVENT Job %d COMPLETED successfully.", job.job_id);
             } else if (final_state == FAILED) {
@@ -723,10 +979,13 @@ void release_worker_resources(int worker_id, JobDispatch job) {
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
-            worker_vec->workers[i].jobs--;
-            worker_vec->workers[i].free_cores += job.cores;
-            worker_vec->workers[i].free_ram += job.ram;
-            worker_vec->workers[i].free_gpu += job.gpu;
+            Worker *w = &worker_vec->workers[i];
+            if (w->state != DEAD) {
+                w->jobs--;
+                w->free_cores += job.cores;
+                w->free_ram += job.ram;
+                w->free_gpu += job.gpu;
+            }
             break;
         }
     }
