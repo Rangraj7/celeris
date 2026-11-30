@@ -34,6 +34,11 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
             return -1;
         }
         strcpy(ctx->fallback_ip, argv[i++]);
+        struct in_addr checked_ip;
+        if (inet_pton(AF_INET, ctx->fallback_ip, &checked_ip) != 1) {
+            fprintf(stderr,"Invalid fallback IPv4 address: %s\n",ctx->fallback_ip);
+            return -1;
+        }
 
         const char *port_text = argv[i++];
         char *end;
@@ -47,6 +52,7 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
         ctx->has_fallback = true;
     }
 
+    bool cores_seen = false, ram_seen = false, gpu_seen = false, port_seen = false;
     while (i < argc) {
         const char *flag = argv[i++];
         if (i >= argc) {
@@ -58,17 +64,42 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
         int min = 1;
         int max = INT_MAX;
 
-        if(strcmp(flag,"-cores") == 0){
+        if (strcmp(flag, "-cores") == 0)
+        {
+            if(cores_seen){
+                return -1;
+            }
+            cores_seen = true;
             destination = &ctx->cores;
-        }else if(strcmp(flag,"-ram") == 0){
+        }
+        else if (strcmp(flag, "-ram") == 0)
+        {
+            if(ram_seen){
+                return -1;
+            }
+            ram_seen = true;
             destination = &ctx->ram_mb;
-        }else if(strcmp(flag,"-gpu") == 0){
+        }
+        else if (strcmp(flag, "-gpu") == 0)
+        {
+            if(gpu_seen){
+                return -1;
+            }
+            gpu_seen = true;
             destination = &ctx->gpu;
             min = 0;
-        }else if(strcmp(flag,"-discovery-port") == 0){
+        }
+        else if (strcmp(flag, "-discovery-port") == 0)
+        {
+            if(port_seen){
+                return -1;
+            }
+            port_seen = true;
             destination = &ctx->discovery_port;
             max = 65535;
-        }else{
+        }
+        else
+        {
             return -1;  // unknown flag
         }
 
