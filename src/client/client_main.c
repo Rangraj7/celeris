@@ -169,6 +169,23 @@ int main(int argc, char** argv) {
     }
 
     printf("Logged in as %s.\n", ctx.username);
+
+    char target_ip[CLIENT_IP_MAX_LEN];
+    int target_port = 0;
+
+    if (client__discover_scheduler(&ctx, target_ip, sizeof(target_ip), &target_port) != 0)
+    {
+        if (!ctx.has_fallback)
+        {
+            log_line("CLIENT", "UDP discovery failed and no fallback scheduler address was provided.");
+            return 1;
+        }
+        strncpy(target_ip, ctx.fallback_ip, sizeof(target_ip) - 1);
+        target_ip[sizeof(target_ip) - 1] = '\0';
+        target_port = ctx.fallback_port;
+        log_line("CLIENT", "No discovery reply; using fallback %s:%d.", target_ip, target_port);
+    }
+
     fflush(stdout);
     return 0;
 }

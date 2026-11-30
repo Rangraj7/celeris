@@ -7,6 +7,8 @@
 #define CLIENT_DEFAULT_DISCOVERY_PORT 9999
 #define CLIENT_USERNAME_MAX_LEN 31
 #define CLIENT_IP_MAX_LEN 64
+#define CLIENT_DISCOVERY_RETRIES 3
+#define CLIENT_DISCOVERY_TIMEOUT_MS 2000
 
 typedef struct {
     char username[CLIENT_USERNAME_MAX_LEN + 1]; // stores validated username + '\0'
@@ -27,3 +29,5 @@ int client__prompt_username(char* out, size_t out_cap);
 
 /* Parser for CLI arguments (prototype) */
 int client__parse_client_args(int argc, char** argv, ClientContext *ctx);
+
+int client__discover_scheduler(const ClientContext *ctx, char* out_ip, size_t ip_cap, int* out_port);
