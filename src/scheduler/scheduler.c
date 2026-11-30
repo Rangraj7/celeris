@@ -289,15 +289,19 @@ void* handle_worker(void* arg) {
         if (tok != NULL && !strcmp(tok, "HEARTBEAT")) {
             double cpu_load = 0.0;
             int reported_jobs = 0;
-            if (sscanf(buf, "HEARTBEAT %lf %d", &cpu_load, &reported_jobs) >= 1) {
+            int offset = 0;
+            int parsed = sscanf(buf, "HEARTBEAT %lf %d%n", &cpu_load, &reported_jobs, &offset);
+            if (parsed >= 1) {
                 if (cpu_load < 0.0) cpu_load = 0.0;
                 if (cpu_load > 100.0) cpu_load = 100.0;
                 int recovered = 0;
+                int worker_active = 0;
                 pthread_mutex_lock(&worker_vec_mut);
                 for (size_t i = 0; i < worker_vec->size; i++) {
                     if (worker_vec->workers[i].id == worker_id) {
                         Worker *w = &worker_vec->workers[i];
                         if (w->state != DEAD) {
+                            worker_active = 1;
                             w->last_heartbeat = monotonic_now();
                             w->missed_heartbeats = 0;
                             w->cpu_load = cpu_load;
@@ -310,6 +314,21 @@ void* handle_worker(void* arg) {
                     }
                 }
                 pthread_mutex_unlock(&worker_vec_mut);
+                if (worker_active && parsed == 2 && reported_jobs > 0) {
+                    const char *p = buf + offset;
+                    pthread_mutex_lock(&job_table->mut);
+                    for (int k = 0; k < reported_jobs; k++) {
+                        int jid = 0, cur_ram = 0, consumed = 0;
+                        long page_faults = 0;
+                        double cpu_time = 0.0;
+                        if (sscanf(p, " %d %d %ld %lf%n", &jid, &cur_ram, &page_faults, &cpu_time, &consumed) != 4) {
+                            break;
+                        }
+                        job_table_update_telemetry_locked(jid, worker_id, cur_ram, page_faults, cpu_time);
+                        p += consumed;
+                    }
+                    pthread_mutex_unlock(&job_table->mut);
+                }
                 if (recovered) {
                     log_line("SCHEDULER", "Worker %d SUSPECTED -> ALIVE (heartbeat received)", worker_id);
                 }
@@ -334,11 +353,13 @@ void* handle_worker(void* arg) {
                 if (disc) break;
             }
         } else if (tok != NULL && !strcmp(tok, "DONE")) {
-            int job_id;
-            if (sscanf(buf, "DONE %d", &job_id) == 1) {
+            int job_id = 0, peak_ram = 0;
+            int parsed = sscanf(buf, "DONE %d %d", &job_id, &peak_ram);
+            if (parsed >= 1) {
+                if (parsed < 2 || peak_ram < 0) peak_ram = 0;
                 JobDispatch info;
                 int defer = 0;
-                if (job_table_finish_job(job_id, worker_id, COMPLETED, 0, NULL, &info, &defer) == 0) {
+                if (job_table_finish_job(job_id, worker_id, COMPLETED, 0, NULL, peak_ram, &info, &defer) == 0) {
                     release_worker_resources(worker_id, info);
                     log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (Worker %d)", job_id, worker_id);
                     if (!defer) {
@@ -348,14 +369,15 @@ void* handle_worker(void* arg) {
                 }
             }
         } else if (tok != NULL && !strcmp(tok, "FAIL")) {
-            int job_id, exit_code, offset = 0;
-            if (sscanf(buf, "FAIL %d %d%n", &job_id, &exit_code, &offset) == 2) {
+            int job_id = 0, exit_code = 0, peak_ram = 0, offset = 0;
+            if (sscanf(buf, "FAIL %d %d %d%n", &job_id, &exit_code, &peak_ram, &offset) == 3) {
+                if (peak_ram < 0) peak_ram = 0;
                 const char *reason = buf + offset;
                 while (*reason == ' ') reason++;
                 if (*reason == '\0') reason = "Unknown error";
                 JobDispatch info;
                 int defer = 0;
-                if (job_table_finish_job(job_id, worker_id, FAILED, exit_code, reason, &info, &defer) == 0) {
+                if (job_table_finish_job(job_id, worker_id, FAILED, exit_code, reason, peak_ram, &info, &defer) == 0) {
                     release_worker_resources(worker_id, info);
                     log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Worker %d, %s)", job_id, worker_id, reason);
                     if (!defer) {
@@ -514,11 +536,15 @@ void* handle_client(void* arg) {
                     char state_str[32];
                     job_state_to_str(st.state, state_str);
                     if ((st.state == FAILED || st.state == FAILED_PERMANENT) && st.fail_reason[0] != '\0') {
-                        if (send_msg(cs->fd, "STATUS %d %s %d %s %s",
-                                     st.job_id, state_str, st.worker_id, st.user, st.fail_reason) < 0) err = 1;
+                        if (send_msg(cs->fd, "STATUS %d %s %d %s %d %d %d %ld %.2f %s",
+                                     st.job_id, state_str, st.worker_id, st.user,
+                                     st.cur_ram, st.peak_ram, st.ram,
+                                     st.page_faults, st.cpu_time, st.fail_reason) < 0) err = 1;
                     } else {
-                        if (send_msg(cs->fd, "STATUS %d %s %d %s",
-                                     st.job_id, state_str, st.worker_id, st.user) < 0) err = 1;
+                        if (send_msg(cs->fd, "STATUS %d %s %d %s %d %d %d %ld %.2f",
+                                     st.job_id, state_str, st.worker_id, st.user,
+                                     st.cur_ram, st.peak_ram, st.ram,
+                                     st.page_faults, st.cpu_time) < 0) err = 1;
                     }
                 }
                 pthread_mutex_unlock(&cs->mut);
@@ -585,6 +611,7 @@ void* handle_client(void* arg) {
                         target_worker_id = job->worker_id;
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job->cur_ram = 0;
                         job->running_notified = 0;
                         job->pending_finish = 0;
                         cancelled = 1;
@@ -786,6 +813,7 @@ void rescue_worker_jobs(int worker_id) {
             add_unique_user(users, &user_count, j->user);
             j->state = LOST;
             j->worker_id = -1;
+            j->cur_ram = 0;
             j->running_notified = 0;
             j->pending_finish = 0;
             RescuedJob *r = &rescued[rescued_count++];
@@ -801,6 +829,9 @@ void rescue_worker_jobs(int worker_id) {
             } else {
                 j->state = QUEUED;
                 j->queued_at = now;
+                j->peak_ram = 0;
+                j->page_faults = 0;
+                j->cpu_time = 0.0;
                 requeue_job_id_locked(j->job_id);
                 r->perm_failed = 0;
                 requeued_any = 1;

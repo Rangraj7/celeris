@@ -86,6 +86,10 @@ static inline void requeue_job_id(int job_id) {
         j->queued_at = time(NULL);
         j->running_notified = 0;
         j->pending_finish = 0;
+        j->cur_ram = 0;
+        j->peak_ram = 0;
+        j->page_faults = 0;
+        j->cpu_time = 0.0;
     }
     pthread_mutex_unlock(&job_table->mut);
     requeue_job_id_locked(job_id);

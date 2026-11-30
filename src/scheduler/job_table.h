@@ -34,6 +34,10 @@ typedef struct {
     int attempts;
     int running_notified;
     int pending_finish;
+    int cur_ram;
+    int peak_ram;
+    long page_faults;
+    double cpu_time;
     char fail_reason[256];
     char *output; // sliding buffer keeping up to last 64 KB
     size_t output_len;
@@ -53,6 +57,11 @@ typedef struct {
     JobState state;
     int worker_id;
     int exit_code;
+    int ram;
+    int cur_ram;
+    int peak_ram;
+    long page_faults;
+    double cpu_time;
     char user[256];
     char fail_reason[256];
 } JobStatus;
@@ -132,11 +141,32 @@ static inline Job *job_table_insert_locked(const Job *tmpl) {
     j->worker_id = -1;
     j->running_notified = 0;
     j->pending_finish = 0;
+    j->cur_ram = 0;
+    j->peak_ram = 0;
+    j->page_faults = 0;
+    j->cpu_time = 0.0;
     j->output = NULL;
     j->output_len = 0;
     j->output_cap = 0;
     job_table->entries[job_table->size++] = j;
     return j;
+}
+
+// Must hold job_table->mut
+static inline void job_table_update_telemetry_locked(int job_id, int worker_id,
+                                                     int cur_ram, long page_faults,
+                                                     double cpu_time) {
+    Job *j = job_table_get_locked(job_id);
+    if (!j || j->state != RUNNING || j->worker_id != worker_id) return;
+    if (cur_ram < 0) cur_ram = 0;
+    if (page_faults < 0) page_faults = 0;
+    if (cpu_time < 0.0) cpu_time = 0.0;
+    j->cur_ram = cur_ram;
+    if (cur_ram > j->peak_ram) {
+        j->peak_ram = cur_ram;
+    }
+    j->page_faults = page_faults;
+    j->cpu_time = cpu_time;
 }
 
 static inline int job_table_append_output(int job_id, const char *data, size_t len) {
@@ -205,6 +235,11 @@ static inline int job_table_get_status(int job_id, JobStatus *out) {
     out->state = j->state;
     out->worker_id = j->worker_id;
     out->exit_code = j->exit_code;
+    out->ram = j->ram;
+    out->cur_ram = j->cur_ram;
+    out->peak_ram = j->peak_ram;
+    out->page_faults = j->page_faults;
+    out->cpu_time = j->cpu_time;
     memcpy(out->user, j->user, sizeof(out->user));
     out->user[sizeof(out->user) - 1] = '\0';
     memcpy(out->fail_reason, j->fail_reason, sizeof(out->fail_reason));
@@ -240,7 +275,7 @@ static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_
 }
 
 static inline int job_table_finish_job(int job_id, int worker_id, JobState final_state,
-                                       int exit_code, const char *reason,
+                                       int exit_code, const char *reason, int peak_ram,
                                        JobDispatch *out_info, int *out_defer_event) {
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
@@ -250,6 +285,10 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
     }
     j->state = final_state;
     j->exit_code = exit_code;
+    if (peak_ram > j->peak_ram) {
+        j->peak_ram = peak_ram;
+    }
+    j->cur_ram = 0;
     if (reason) {
         snprintf(j->fail_reason, sizeof(j->fail_reason), "%s", reason);
     } else {
@@ -267,7 +306,7 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
 }
 
 // Returns 1 if this (worker_id, attempt) is still active (or awaiting deferred finish),
-// 0 if the job was already rescued/requeued/failed-permanent.
+// 0 if the job was already rescued/requeued/cancelled/failed-permanent.
 static inline int job_table_should_notify_running(int job_id, int worker_id, int attempt) {
     int ok = 0;
     pthread_mutex_lock(&job_table->mut);
