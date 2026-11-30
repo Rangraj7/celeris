@@ -87,9 +87,9 @@ int main(int argc, char** argv) {
     pthread_create(&sched_thr, NULL, scheduler_thread, NULL);
     pthread_detach(disc_thr);
     pthread_detach(sched_thr);
-    printf("[SCHEDULER] Started on port %d. Algorithm: %s\n", port, algo == 0 ? "FIFO" : "PRIORITY");
-    printf("[SCHEDULER] Discovery responder listening on UDP port %d.\n", disc_port);
-    printf("[SCHEDULER] Listening for incoming connections...\n");
+    log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo == 0 ? "FIFO" : "PRIORITY");
+    log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
+    log_line("SCHEDULER", "Listening for incoming connections...");
     while (1) {
         struct sockaddr_in saddr;
         socklen_t slen = sizeof(saddr);
@@ -193,8 +193,8 @@ void* handle_connection(void* arg) {
                         push_back(worker_vec, worker);
                         pthread_mutex_unlock(&worker_vec_mut);
                         wakeup_scheduler();
-                        printf("[SCHEDULER] Worker %d connected. Cores: %d, RAM: %dMB, GPU: %d\n",
-                               worker.id, worker.cores, worker.ram, worker.gpu);
+                        log_line("SCHEDULER", "Worker %d connected (ALIVE). Cores: %d, RAM: %dMB, GPU: %d",
+                                 worker.id, worker.cores, worker.ram, worker.gpu);
                         worker_args_t* args = malloc(sizeof(worker_args_t));
                         args->worker_id = worker.id;
                         args->sock = ws;
@@ -226,7 +226,7 @@ void* handle_connection(void* arg) {
                 client_sock_retain(cs);
                 int client_id = client_push_back(client_vec, tok, cs);
                 pthread_mutex_unlock(&client_vec_mut);
-                printf("[SCHEDULER] Client '%s' connected.\n", tok);
+                log_line("SCHEDULER", "Client '%s' connected.", tok);
                 client_args_t* args = malloc(sizeof(client_args_t));
                 args->client_id = client_id;
                 args->sock = cs;
@@ -260,10 +260,14 @@ void* handle_worker(void* arg) {
         (void)tok;
     }
     WorkerSock *vec_ws = NULL;
+    int became_dead = 0;
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
-            worker_vec->workers[i].state = DEAD;
+            if (worker_vec->workers[i].state != DEAD) {
+                worker_vec->workers[i].state = DEAD;
+                became_dead = 1;
+            }
             vec_ws = worker_vec->workers[i].sock;
             worker_vec->workers[i].sock = NULL;
             break;
@@ -274,7 +278,9 @@ void* handle_worker(void* arg) {
     worker_sock_close(ws);
     worker_sock_release(vec_ws);
     worker_sock_release(ws);
-    printf("[SCHEDULER] Worker %d disconnected.\n", worker_id);
+    if (became_dead) {
+        log_line("SCHEDULER", "Worker %d -> DEAD (disconnected)", worker_id);
+    }
     return NULL;
 }
 
@@ -314,7 +320,10 @@ void* handle_client(void* arg) {
             }
             pthread_mutex_unlock(&cs->mut);
             if (added == 0) {
+                log_line("SCHEDULER", "Job %d SUBMITTED by %s", job_id, user);
                 wakeup_scheduler();
+            } else {
+                log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
             }
             if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
@@ -355,7 +364,7 @@ void* handle_client(void* arg) {
     client_sock_close(cs);
     client_sock_release(vec_cs);
     client_sock_release(cs);
-    printf("[SCHEDULER] Client %s disconnected.\n", user);
+    log_line("SCHEDULER", "Client '%s' disconnected.", user);
     return NULL;
 }
 
@@ -455,6 +464,8 @@ void run_fifo(void) {
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
+        log_line("SCHEDULER", "Job %d -> Worker %d (FIFO)", dispatch.job_id, worker_id);
+        log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
         send_job_to_worker(ws, worker_id, dispatch);
     }
 }
@@ -524,15 +535,21 @@ void run_prio(void) {
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
+        log_line("SCHEDULER", "Job %d -> Worker %d (PRIORITY, effective prio %d)", dispatch.job_id, worker_id, best_prio);
+        log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
         send_job_to_worker(ws, worker_id, dispatch);
     }
 }
 
 void worker_send_failure(int worker_id, JobDispatch job) {
+    int became_dead = 0;
     pthread_mutex_lock(&worker_vec_mut);
     for (size_t i = 0; i < worker_vec->size; i++) {
         if (worker_vec->workers[i].id == worker_id) {
-            worker_vec->workers[i].state = DEAD;
+            if (worker_vec->workers[i].state != DEAD) {
+                worker_vec->workers[i].state = DEAD;
+                became_dead = 1;
+            }
             worker_vec->workers[i].jobs--;
             worker_vec->workers[i].free_cores += job.cores;
             worker_vec->workers[i].free_ram += job.ram;
@@ -541,7 +558,11 @@ void worker_send_failure(int worker_id, JobDispatch job) {
         }
     }
     pthread_mutex_unlock(&worker_vec_mut);
+    if (became_dead) {
+        log_line("SCHEDULER", "Worker %d -> DEAD (send failed)", worker_id);
+    }
     requeue_job_id(job.job_id);
+    log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (requeued after Worker %d send failure)", job.job_id, worker_id);
     wakeup_scheduler();
 }
 
