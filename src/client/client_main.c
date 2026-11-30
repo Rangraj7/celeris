@@ -140,7 +140,7 @@ int client__parse_client_args(int argc, char** argv, ClientContext* ctx) {
 
             strcpy(ctx->username, val);
             ctx->has_cli_user = true;
-        } else if(strcmp(flag, "-discovery_port") == 0) {
+        } else if(strcmp(flag, "-discovery-port") == 0) {
             int disc_port = 0;
             if(_parse_port_str(val, &disc_port) != 0) {
                 return -1;
