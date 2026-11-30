@@ -43,6 +43,11 @@ After the handshake, communication is asynchronous:
   - Reply: `LOGS <job_id> <nbytes>` followed immediately by `<nbytes>` raw bytes (no raw bytes if `nbytes == 0`)
   - Error: `ERROR Job <job_id> not found`
 
+- Cancel Job:
+  - Request: `CANCEL <job_id>`
+  - Reply: `CANCELLED <job_id>`
+  - Error: `ERROR Job <job_id> not found` or `ERROR Job <job_id> cannot be cancelled (state: <state>)`
+
 ## Scheduler to Client (Async)
 
 - Event:
@@ -61,6 +66,10 @@ After the handshake, communication is asynchronous:
   - `JOB <job_id> <bin_path> <cores> <ram> <time> <gpu> <username> <file_size>`
   - Followed immediately by `<file_size>` raw bytes sent in chunks via `send_bytes()`.
   - If `<file_size>` is `0` (e.g., bare PATH command like `ls`), no raw bytes follow and the worker runs `<bin_path>` directly via `execvp()`.
+
+- Cancel Job
+  - `CANCEL <job_id>`
+  - Worker should SIGKILL and reap it with waitpid()
 
 ## Worker to Scheduler
 

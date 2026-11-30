@@ -547,6 +547,118 @@ void* handle_client(void* arg) {
                 free(out_buf);
                 if (err) break;
             }
+        } else if (tok != NULL && !strcmp(tok, "CANCEL")) {
+            int job_id;
+            if (sscanf(buf, "CANCEL %d", &job_id) == 1) {
+                JobState old_state = INVALID;
+                int target_worker_id = -1;
+                WorkerSock *target_ws = NULL;
+                char owner[256] = {0};
+                int cancelled = 0;
+                int found = 0;
+                pthread_mutex_lock(&queue->mut);
+                pthread_mutex_lock(&job_table->mut);
+                Job *job = job_table_get_locked(job_id);
+                if (job) {
+                    found = 1;
+                    old_state = job->state;
+                    snprintf(owner, sizeof(owner), "%s", job->user);
+                    if (job->state == QUEUED) {
+                        int ind = -1;
+                        for (int j = 0; j < queue->size; j++) {
+                            if (queue->job_ids[j] == job_id) {
+                                ind = j;
+                                break;
+                            }
+                        }
+                        if (ind != -1) {
+                            remove_job_id_at(ind);
+                        }
+                        job->state = CANCELLED;
+                        job->worker_id = -1;
+                        cancelled = 1;
+                    } else if (job->state == WAITING) {
+                        job->state = CANCELLED;
+                        job->worker_id = -1;
+                        cancelled = 1;
+                    } else if (job->state == RUNNING) {
+                        target_worker_id = job->worker_id;
+                        job->state = CANCELLED;
+                        job->worker_id = -1;
+                        job->running_notified = 0;
+                        job->pending_finish = 0;
+                        cancelled = 1;
+                        pthread_mutex_lock(&worker_vec_mut);
+                        for (size_t i = 0; i < worker_vec->size; i++) {
+                            if (worker_vec->workers[i].id == target_worker_id) {
+                                Worker *w = &worker_vec->workers[i];
+                                if (w->state != DEAD) {
+                                    w->jobs--;
+                                    w->free_cores += job->cores;
+                                    w->free_ram += job->ram;
+                                    w->free_gpu += job->gpu;
+                                }
+                                if (w->sock) {
+                                    target_ws = w->sock;
+                                    worker_sock_retain(target_ws);
+                                }
+                                break;
+                            }
+                        }
+                        pthread_mutex_unlock(&worker_vec_mut);
+                    }
+                }
+                pthread_mutex_unlock(&job_table->mut);
+                pthread_mutex_unlock(&queue->mut);
+                int err = 0;
+                if (cancelled) {
+                    if (old_state == RUNNING && target_ws) {
+                        pthread_mutex_lock(&target_ws->mut);
+                        if (!target_ws->closed && target_ws->fd >= 0) {
+                            if (send_msg(target_ws->fd, "CANCEL %d", job_id) < 0) {
+                                shutdown(target_ws->fd, SHUT_RDWR);
+                            }
+                        }
+                        pthread_mutex_unlock(&target_ws->mut);
+                        worker_sock_release(target_ws);
+                    }
+                    pthread_mutex_lock(&cs->mut);
+                    if (cs->closed || cs->fd < 0) {
+                        err = 1;
+                    } else if (send_msg(cs->fd, "CANCELLED %d", job_id) < 0) {
+                        err = 1;
+                    }
+                    pthread_mutex_unlock(&cs->mut);
+                    if (old_state == RUNNING) {
+                        log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",
+                                 job_id, user);
+                        send_to_user(owner, "EVENT Job %d RUNNING -> CANCELLED (requested by %s).",
+                                     job_id, user);
+                        wakeup_scheduler();
+                    } else {
+                        char old_str[32];
+                        job_state_to_str(old_state, old_str);
+                        log_line("SCHEDULER", "Job %d %s -> CANCELLED (requested by %s)",
+                                 job_id, old_str, user);
+                        send_to_user(owner, "EVENT Job %d %s -> CANCELLED (requested by %s).",
+                                     job_id, old_str, user);
+                    }
+                } else {
+                    pthread_mutex_lock(&cs->mut);
+                    if (cs->closed || cs->fd < 0) {
+                        err = 1;
+                    } else if (!found) {
+                        if (send_msg(cs->fd, "ERROR Job %d not found", job_id) < 0) err = 1;
+                    } else {
+                        char old_str[32];
+                        job_state_to_str(old_state, old_str);
+                        if (send_msg(cs->fd, "ERROR Job %d cannot be cancelled (state: %s)",
+                                     job_id, old_str) < 0) err = 1;
+                    }
+                    pthread_mutex_unlock(&cs->mut);
+                }
+                if (err) break;
+            }
         }
     }
     pthread_mutex_lock(&client_vec_mut);
