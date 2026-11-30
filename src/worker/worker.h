@@ -2,6 +2,7 @@
 #define WORKER_H
 
 #include <stdbool.h>
+#include"msg.h"
 
 #define DEFAULT_DISCOVERY_PORT 9999
 
@@ -28,6 +29,10 @@ typedef struct {
     bool has_fallback;
     int discovery_port;
     int sched_fd;
+    msg_reader_t reader; //buffers incoming TCP data
 } WorkerContext;
+
+int discover_scheduler(WorkerContext *ctx,char *scheduler_ip,int *scheduler_port);
+int connect_and_register(WorkerContext *ctx,char *ip,int port,msg_reader_t *reader);
 
 #endif
