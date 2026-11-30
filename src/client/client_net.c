@@ -94,7 +94,7 @@ int client__discover_scheduler(const ClientContext *ctx, char* out_ip, size_t ip
 
         char found_ip[CLIENT_IP_MAX_LEN];
         int found_port = 0;
-        if (parse_ipv4_and_port(reply, found_ip, sizeof(found_ip), &found_port) == 0) {
+        if (_parse_ipv4_and_port(reply, found_ip, sizeof(found_ip), &found_port) == 0) {
             strncpy(out_ip, found_ip, ip_cap - 1);
             out_ip[ip_cap - 1] = '\0';
             *out_port = found_port;
