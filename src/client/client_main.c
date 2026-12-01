@@ -18,8 +18,8 @@
 #define MAX_LINE_LEN 256
 
 volatile sig_atomic_t g_running = 1;
-static volatile sig_atomic_t g_follow_active = 0;
-static volatile sig_atomic_t g_follow_interrupted = 0;
+volatile sig_atomic_t g_follow_active = 0;
+volatile sig_atomic_t g_follow_interrupted = 0;
 
 static void _handle_sigint(int sig) {
     (void)sig;

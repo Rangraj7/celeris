@@ -12,8 +12,8 @@
 #include <unistd.h>
 
 extern volatile sig_atomic_t g_running;
-static volatile sig_atomic_t g_follow_active = 0;
-static volatile sig_atomic_t g_follow_interrupted = 0;
+extern volatile sig_atomic_t g_follow_active;
+extern volatile sig_atomic_t g_follow_interrupted;
 
 static int _parse_int_range(const char *s, int min_val, int max_val, int *out) {
     if (!s || *s == '\0') {
@@ -141,12 +141,21 @@ static void _handle_nodes(ClientContext *ctx) {
     }
 
     pthread_mutex_lock(&ctx->proto_mut);
+    bool is_nodes = ctx->reply_is_nodes;
     int count = ctx->nodes_received;
+    char fallback_reply[MSG_MAX_LEN];
+    snprintf(fallback_reply, sizeof(fallback_reply), "%s", ctx->reply_line);
     char rows[CLIENT_MAX_NODES_ROWS][MSG_MAX_LEN];
     for (int i = 0; i < count; i++) {
         snprintf(rows[i], MSG_MAX_LEN, "%s", ctx->nodes_lines[i]);
     }
     pthread_mutex_unlock(&ctx->proto_mut);
+
+    if (!is_nodes) {
+        printf("[Client] %s\n", fallback_reply);
+        fflush(stdout);
+        return;
+    }
 
     printf("Cluster Status\n");
     printf("ID   Status     Cores (Free/Total)  RAM (Free/Total)  GPU (Free/Total)  Jobs\n");
@@ -201,7 +210,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     } else if (strcmp(reply, "QUEUE_FULL") == 0) {
         printf("[Client] Job queue is full (QUEUE_FULL).\n");
     } else if (strncmp(reply, "ERROR ", 6) == 0) {
-        printf("[Client] %s\n", reply);
+        printf("[Client] %s\n", reply + 6);
     } else {
         printf("[Client] Unexpected reply: %s\n", reply);
     }
