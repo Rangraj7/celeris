@@ -1,12 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-#include "../../include/msg.h"
-#include "jobs.h"
-
-#include <errno.h>
-#include <limits.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
