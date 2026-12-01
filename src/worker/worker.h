@@ -19,6 +19,7 @@ typedef struct {
     pid_t pid;
     bool active;
     bool finished;
+    bool cancelled;
 
     int cores;
     int ram_mb;
@@ -79,5 +80,6 @@ int start_job_monitor(WorkerContext *ctx);
 void stop_job_monitor(WorkerContext *ctx);
 void kill_all_jobs(WorkerContext *ctx);
 int send_worker_heartbeat(WorkerContext *ctx, double load);
+int cancel_job(WorkerContext *ctx, int job_id);
 
 #endif

@@ -376,6 +376,45 @@ int launch_job(WorkerContext *ctx, ActiveJob *job, char *program, bool uploaded)
     return 0;
 }
 
+
+//Request cancellation; the monitor handles reaping and cleanup.
+int cancel_job(WorkerContext *ctx, int job_id) {
+    pthread_mutex_lock(&ctx->jobs_lock);
+
+    for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+        ActiveJob *job = &ctx->jobs[i];
+
+        if (!job->active || job->pid <= 0 || job->finished || job->job_id != job_id) {
+            continue;
+        }
+
+        if (job->cancelled) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return 0;
+        }
+
+        //Negative PID targets the job's whole process group.
+        int result = kill(-job->pid, SIGKILL);
+
+        //If the group is gone, check the main process itself.
+        if (result < 0 && errno == ESRCH) {
+            result = kill(job->pid, SIGKILL);
+        }
+
+        if (result < 0 && errno != ESRCH) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return -1;
+        }
+
+        job->cancelled = true;
+        pthread_mutex_unlock(&ctx->jobs_lock);
+        return 0;
+    }
+
+    pthread_mutex_unlock(&ctx->jobs_lock);
+    return 1; //Already finished or not running on this worker.
+}
+
 int handle_job_message(WorkerContext *ctx, const char *message) {
     JobRequest request;
 
@@ -582,7 +621,8 @@ void *monitor_jobs(void *arg) {
                 job->finished = true;
                 ctx->active_jobs--;
             }
-
+            //Read this flag while holding the lock used by cancel_job().
+            bool cancelled = job->cancelled;
             pthread_mutex_unlock(&ctx->jobs_lock);
 
             if (result < 0) {
@@ -673,16 +713,22 @@ void *monitor_jobs(void *arg) {
                 snprintf(reason, sizeof(reason), "Exited with code %d", exit_code);
             }
 
-            char header[256];
+            //The scheduler already marked a cancelled job CANCELLED.
+            //Do not report it as a normal completion or failure.
+            if (!cancelled) {
+                char header[256];
 
-            if (reason[0] == '\0') {
-                snprintf(header, sizeof(header), "DONE %d %d", job->job_id, job->peak_ram);
+                if (reason[0] == '\0') {
+                    snprintf(header, sizeof(header), "DONE %d %d", job->job_id, job->peak_ram);
+                } else {
+                    snprintf(header, sizeof(header), "FAIL %d %d %d %s", job->job_id, exit_code, job->peak_ram, reason);
+                }
+
+                if (send_job_message(ctx, header, NULL, 0) != 0) {
+                    return NULL;
+                }
             } else {
-                snprintf(header, sizeof(header), "FAIL %d %d %d %s", job->job_id, exit_code, job->peak_ram, reason);
-            }
-
-            if (send_job_message(ctx, header, NULL, 0) != 0) {
-                return NULL;
+                log_line("WORKER", "Job %d cancelled and reaped.", job->job_id);
             }
 
             close(job->output_fd);

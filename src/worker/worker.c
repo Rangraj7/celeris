@@ -264,20 +264,48 @@ int main(int argc, char **argv) {
         pthread_t heartbeat_thread;
         if (pthread_create(&heartbeat_thread, NULL, send_heartbeats, &ctx) != 0) {
             log_line(tag, "Could not start heartbeat thread.");
+            stop_job_monitor(&ctx);
+            kill_all_jobs(&ctx);
             close(ctx.sched_fd);
             return 1;
         }
 
         //For this part, just print received instructions
+        //Receive job assignments and cancellation requests.
         char message[MSG_MAX_LEN];
+
         while (recv_msg(&ctx.reader, message, sizeof(message)) == 1) {
-            if(strncmp(message,"JOB ",4)==0){
+            if(strncmp(message, "JOB ", 4)==0){
                 if (handle_job_message(&ctx, message) != 0) {
                     log_line(tag, "Could not receive or start job.");
-                    //failed transfer may leave binary bytes on the socket, reconnect rather than reading those bytes as commands.
+                    //A failed transfer may leave binary bytes; reconnect.
                     break;
                 }
-            }else log_line(tag, "Received: %s", message);
+            }else if(strncmp(message, "CANCEL ", 7)==0){
+                const char *text = message + 7;
+                char *end;
+                errno = 0;
+
+                long long job_id = strtoll(text, &end, 10);
+
+                if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
+                    log_line(tag, "Invalid CANCEL message: %s", message);
+                    continue;
+                }
+
+                int result = cancel_job(&ctx, (int)job_id);
+
+                if (result < 0) {
+                    log_line(tag, "Could not cancel job %d.", (int)job_id);
+                    break;
+                }
+
+                if (result == 1) {
+                    log_line(tag, "Job %d is no longer running here.", (int)job_id);
+                }
+            }else{
+                log_line(tag, "Received: %s", message);
+            }
         }
         log_line(tag, "Disconnected. Searching for scheduler again.");
 
