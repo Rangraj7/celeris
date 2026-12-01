@@ -2,7 +2,7 @@
 #define WORKER_H
 
 #include <stdbool.h>
-#include"msg.h"
+#include"../../include/msg.h"
 
 #define DEFAULT_DISCOVERY_PORT 9999
 

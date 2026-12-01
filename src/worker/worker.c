@@ -1,3 +1,5 @@
+#define _DEFAULT_SOURCE
+
 #define _POSIX_C_SOURCE 200809L
 #include"../../include/msg.h" //updated receive and send funcs
 #include "worker.h"
@@ -17,8 +19,40 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
+#include<pthread.h>
 
-static int parse_args(int argc, char **argv, WorkerContext *ctx) {
+//send heartbeats even when main is waiting for messages
+void* send_heartbeats(void* arg) {
+    WorkerContext *ctx = arg;
+    int sock = ctx->sched_fd;
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores <= 0) {
+        cores = 1;
+    }
+
+    while(1){
+        double load = 0;
+        if (getloadavg(&load, 1) != 1) {
+            load = 0;
+        }
+        load = (load / cores) * 100;
+        if (load > 100) {
+            load = 100;
+        }
+        if (load < 0) {
+            load = 0;
+        }
+        //no jobs run yet, so the running job count is 0
+        if (send_msg(sock, "HEARTBEAT %.2f %d", load, 0) < 0) {
+            //wake main if it is waiting in recv_msg()
+            shutdown(sock, SHUT_RDWR);
+            return NULL;
+        }
+        sleep(2);
+    }
+}
+
+int parse_args(int argc, char **argv, WorkerContext *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->worker_id = -1;
     ctx->sched_fd = -1;
@@ -117,7 +151,7 @@ static int parse_args(int argc, char **argv, WorkerContext *ctx) {
     return 0;
 }
 
-static void clamp_hardware_limits(WorkerContext *ctx) {
+void clamp_hardware_limits(WorkerContext *ctx) {
     long real_cores = sysconf(_SC_NPROCESSORS_ONLN);
     if (real_cores <= 0) {
         log_line("WORKER", "Could not find CPU core count.");
@@ -212,6 +246,12 @@ int main(int argc, char **argv) {
         char tag[32];
         snprintf(tag, sizeof(tag), "WORKER %d", ctx.worker_id);
         log_line(tag, "Registered successfully. Waiting for jobs.");
+        pthread_t heartbeat_thread;
+        if (pthread_create(&heartbeat_thread, NULL, send_heartbeats, &ctx) != 0) {
+            log_line(tag, "Could not start heartbeat thread.");
+            close(ctx.sched_fd);
+            return 1;
+        }
 
         //For this part, just print received instructions
         char message[MSG_MAX_LEN];
@@ -220,6 +260,9 @@ int main(int argc, char **argv) {
         }
         log_line(tag, "Disconnected. Searching for scheduler again.");
 
+        //stop the sender before this socket is closed or replaced
+        shutdown(ctx.sched_fd, SHUT_RDWR);
+        pthread_join(heartbeat_thread, NULL);
         close(ctx.sched_fd);
         ctx.sched_fd = -1;
         ctx.worker_id = -1;
