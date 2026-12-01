@@ -10,6 +10,7 @@
 #define CLIENT_IP_MAX_LEN 64
 #define CLIENT_DISCOVERY_RETRIES 3
 #define CLIENT_DISCOVERY_TIMEOUT_MS 2000
+#define CLIENT_MAX_NODES_ROWS 256
 
 typedef struct {
     int job_id;
@@ -40,11 +41,19 @@ typedef struct {
     bool connected;
     bool awaiting_reply;
     bool has_reply;
+    bool reply_failed;
+
     bool reply_is_nodes;
     int nodes_expected;
     int nodes_received;
+    char nodes_lines[CLIENT_MAX_NODES_ROWS][MSG_MAX_LEN];
+
+    bool reply_is_logs;
+    int logs_job_id;
+    size_t logs_nbytes;
+    char *logs_data;
+
     char reply_line[MSG_MAX_LEN];
-    char nodes_lines[256][MSG_MAX_LEN];
 } ClientContext;
 
 bool client__is_valid_username(const char *name);

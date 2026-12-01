@@ -17,10 +17,16 @@
 
 #define MAX_LINE_LEN 256
 
-static volatile sig_atomic_t g_running = 1;
+volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_follow_active = 0;
+static volatile sig_atomic_t g_follow_interrupted = 0;
 
 static void _handle_sigint(int sig) {
     (void)sig;
+    if (g_follow_active) {
+        g_follow_interrupted = 1;
+        return;
+    }
     g_running = 0;
 }
 
@@ -171,6 +177,8 @@ static void _run_session(ClientContext *ctx) {
     }
 
     char cmd_buf[MSG_MAX_LEN];
+    bool need_prompt = true;
+
     while (g_running) {
         pthread_mutex_lock(&ctx->proto_mut);
         bool active = ctx->connected;
@@ -179,8 +187,11 @@ static void _run_session(ClientContext *ctx) {
             break;
         }
 
-        printf("client> ");
-        fflush(stdout);
+        if (need_prompt) {
+            printf("client> ");
+            fflush(stdout);
+            need_prompt = false;
+        }
 
         struct pollfd pfd;
         memset(&pfd, 0, sizeof(pfd));
@@ -212,6 +223,7 @@ static void _run_session(ClientContext *ctx) {
         if (client__handle_command_line(ctx, cmd_buf) != 0) {
             break;
         }
+        need_prompt = true;
     }
 
     client__stop_reader(ctx, reader_tid);
