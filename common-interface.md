@@ -54,6 +54,15 @@ After the handshake, communication is asynchronous:
   - Reply: `CANCELLED <job_id>`
   - Error: `ERROR Job <job_id> not found` or `ERROR Job <job_id> cannot be cancelled (state: <state>)`
 
+- Follow Logs:
+  - Request: `FOLLOW <job_id>` (also accepts `LOGS <job_id> -f`)
+  - Reply: `FOLLOW <job_id> <nbytes>` followed immediately by `<nbytes>` raw bytes of buffered output so far (skip raw bytes if `nbytes == 0`).
+    - If the job is already finished (`COMPLETED`, `FAILED`, `CANCELLED`, `FAILED_PERMANENT`), `LOG_END <job_id> <state>` is sent immediately after.
+  - Error: `ERROR Job <job_id> not found`
+
+- Unfollow Logs (on Ctrl+C):
+  - Request: `UNFOLLOW <job_id>` (no reply; client returns to prompt immediately and ignores any in-flight `LOG_CHUNK`/`LOG_END` for unfollowed jobs)
+
 ## Scheduler to Client (Async)
 
 - Event:
@@ -66,6 +75,10 @@ After the handshake, communication is asynchronous:
     - `EVENT Job <job_id> (attempt <n>) RUNNING on Worker <id>.` (for retries where `<n> > 1`)
     - `EVENT Job <job_id> FAILED_PERMANENT (exceeded 3 retry attempts).`
     - `EVENT Job <job_id> <old_state> -> CANCELLED (requested by <username>).`
+
+- Streaming Log Frames:
+  - `LOG_CHUNK <job_id> <nbytes>` followed immediately by `<nbytes>` raw bytes (never interleaved with `EVENT` or command replies).
+  - `LOG_END <job_id> <state>` sent when a followed job reaches a terminal state (`COMPLETED`, `FAILED`, `CANCELLED`, `FAILED_PERMANENT`), telling the client to print the finish footer and return to the prompt.
 
 ## Scheduler to Worker
 
