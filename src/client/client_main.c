@@ -88,10 +88,11 @@ int client__prompt_username(char *out, size_t out_cap) {
 
         _trim_line_endings(line);
         if (client__is_valid_username(line)) {
-            if (strlen(line) >= out_cap) {
+            size_t len = strlen(line);
+            if (len >= out_cap) {
                 return -1;
             }
-            strcpy(out, line);
+            memcpy(out, line, len + 1);
             return 0;
         }
 
@@ -113,14 +114,15 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
         if (idx + 1 >= argc || argv[idx + 1][0] == '-') {
             return -1;
         }
-        if (strlen(argv[idx]) >= sizeof(ctx->fallback_ip)) {
+        size_t ip_len = strlen(argv[idx]);
+        if (ip_len >= sizeof(ctx->fallback_ip)) {
             return -1;
         }
         int parsed_port = 0;
         if (_parse_port_str(argv[idx + 1], &parsed_port) != 0) {
             return -1;
         }
-        strcpy(ctx->fallback_ip, argv[idx]);
+        memcpy(ctx->fallback_ip, argv[idx], ip_len + 1);
         ctx->fallback_port = parsed_port;
         ctx->has_fallback = true;
         idx += 2;
@@ -134,11 +136,12 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
         const char *val = argv[idx++];
 
         if (strcmp(flag, "-user") == 0) {
-            if (!client__is_valid_username(val)) {
+            size_t user_len = strlen(val);
+            if (!client__is_valid_username(val) || user_len >= sizeof(ctx->username)) {
                 fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_' or '.'.\n", val);
                 return -1;
             }
-            strcpy(ctx->username, val);
+            memcpy(ctx->username, val, user_len + 1);
             ctx->has_cli_user = true;
         } else if (strcmp(flag, "-discovery-port") == 0) {
             int disc_port = 0;
@@ -158,12 +161,13 @@ static bool _resolve_target(ClientContext *ctx, char *target_ip, size_t ip_cap, 
     if (client__discover_scheduler(ctx, target_ip, ip_cap, target_port) == 0) {
         return true;
     }
-    if (!ctx->has_fallback) {
+    if (!ctx->has_fallback || ip_cap == 0) {
         log_line("CLIENT", "UDP discovery failed and no fallback scheduler address was provided.");
         return false;
     }
-    strncpy(target_ip, ctx->fallback_ip, ip_cap - 1);
-    target_ip[ip_cap - 1] = '\0';
+    size_t copy_len = strnlen(ctx->fallback_ip, ip_cap - 1);
+    memcpy(target_ip, ctx->fallback_ip, copy_len);
+    target_ip[copy_len] = '\0';
     *target_port = ctx->fallback_port;
     log_line("CLIENT", "No discovery reply; using fallback %s:%d.", target_ip, *target_port);
     return true;
