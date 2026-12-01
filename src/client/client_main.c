@@ -2,36 +2,42 @@
 #include "../../include/msg.h"
 #include "client.h"
 
-#include <pthread.h>
 #include <time.h>
 #include <stdarg.h>
 #include "../../include/utils.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAX_LINE_LEN 256
+
+static volatile sig_atomic_t g_running = 1;
+
+static void _handle_sigint(int sig) {
+    (void)sig;
+    g_running = 0;
+}
 
 bool client__is_valid_username(const char *name) {
     if (!name) {
         return false;
     }
-
     size_t len = strlen(name);
     if (len < 1 || len > CLIENT_USERNAME_MAX_LEN) {
         return false;
     }
-
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)name[i];
         if (!isalnum(c) && c != '_' && c != '.') {
             return false;
         }
     }
-
     return true;
 }
 
@@ -39,14 +45,12 @@ static int _parse_port_str(const char *text, int *out_port) {
     if (!text || *text == '\0') {
         return -1;
     }
-
     errno = 0;
     char *end = NULL;
     long val = strtol(text, &end, 10);
     if (errno != 0 || end == text || *end != '\0' || val < 1 || val > 65535) {
         return -1;
     }
-
     *out_port = (int)val;
     return 0;
 }
@@ -61,7 +65,6 @@ static void _trim_line_endings(char *line) {
 
 int client__prompt_username(char *out, size_t out_cap) {
     char line[MAX_LINE_LEN];
-
     while (1) {
         printf("Username: ");
         fflush(stdout);
@@ -78,7 +81,6 @@ int client__prompt_username(char *out, size_t out_cap) {
         }
 
         _trim_line_endings(line);
-
         if (client__is_valid_username(line)) {
             if (strlen(line) >= out_cap) {
                 return -1;
@@ -96,22 +98,22 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
     ctx->discovery_port = CLIENT_DEFAULT_DISCOVERY_PORT;
     ctx->sock_fd = -1;
     msg_reader_init(&ctx->reader, -1);
+    pthread_mutex_init(&ctx->send_mut, NULL);
+    pthread_mutex_init(&ctx->proto_mut, NULL);
+    pthread_cond_init(&ctx->reply_cond, NULL);
 
     int idx = 1;
     if (idx < argc && argv[idx][0] != '-') {
         if (idx + 1 >= argc || argv[idx + 1][0] == '-') {
             return -1;
         }
-
         if (strlen(argv[idx]) >= sizeof(ctx->fallback_ip)) {
             return -1;
         }
-
         int parsed_port = 0;
         if (_parse_port_str(argv[idx + 1], &parsed_port) != 0) {
             return -1;
         }
-
         strcpy(ctx->fallback_ip, argv[idx]);
         ctx->fallback_port = parsed_port;
         ctx->has_fallback = true;
@@ -123,7 +125,6 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
         if (idx >= argc) {
             return -1;
         }
-
         const char *val = argv[idx++];
 
         if (strcmp(flag, "-user") == 0) {
@@ -131,7 +132,6 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
                 fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_' or '.'.\n", val);
                 return -1;
             }
-
             strcpy(ctx->username, val);
             ctx->has_cli_user = true;
         } else if (strcmp(flag, "-discovery-port") == 0) {
@@ -148,7 +148,83 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
     return 0;
 }
 
+static bool _resolve_target(ClientContext *ctx, char *target_ip, size_t ip_cap, int *target_port) {
+    if (client__discover_scheduler(ctx, target_ip, ip_cap, target_port) == 0) {
+        return true;
+    }
+    if (!ctx->has_fallback) {
+        log_line("CLIENT", "UDP discovery failed and no fallback scheduler address was provided.");
+        return false;
+    }
+    strncpy(target_ip, ctx->fallback_ip, ip_cap - 1);
+    target_ip[ip_cap - 1] = '\0';
+    *target_port = ctx->fallback_port;
+    log_line("CLIENT", "No discovery reply; using fallback %s:%d.", target_ip, *target_port);
+    return true;
+}
+
+static void _run_session(ClientContext *ctx) {
+    pthread_t reader_tid;
+    if (client__start_reader(ctx, &reader_tid) != 0) {
+        client__close_connection(ctx);
+        return;
+    }
+
+    char cmd_buf[MSG_MAX_LEN];
+    while (g_running) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        bool active = ctx->connected;
+        pthread_mutex_unlock(&ctx->proto_mut);
+        if (!active) {
+            break;
+        }
+
+        printf("client> ");
+        fflush(stdout);
+
+        struct pollfd pfd;
+        memset(&pfd, 0, sizeof(pfd));
+        pfd.fd = STDIN_FILENO;
+        pfd.events = POLLIN;
+
+        int ready = poll(&pfd, 1, 200);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+
+        if (ready == 0 || !(pfd.revents & POLLIN)) {
+            continue;
+        }
+
+        if (!fgets(cmd_buf, sizeof(cmd_buf), stdin)) {
+            if (errno == EINTR) {
+                clearerr(stdin);
+                continue;
+            }
+            g_running = 0;
+            break;
+        }
+
+        _trim_line_endings(cmd_buf);
+        if (client__handle_command_line(ctx, cmd_buf) != 0) {
+            break;
+        }
+    }
+
+    client__stop_reader(ctx, reader_tid);
+    client__close_connection(ctx);
+}
+
 int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = _handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+
     ClientContext ctx;
     if (client__parse_client_args(argc, argv, &ctx) != 0) {
         fprintf(stderr, "Usage: ./client [<scheduler_ip> <scheduler_port>] [-user <username>] [-discovery-port <port>]\n");
@@ -162,39 +238,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("Logged in as %s.\n", ctx.username);
-    fflush(stdout);
-
-    char target_ip[CLIENT_IP_MAX_LEN];
-    int target_port = 0;
-
-    if (client__discover_scheduler(&ctx, target_ip, sizeof(target_ip), &target_port) != 0) {
-        if (!ctx.has_fallback) {
-            log_line("CLIENT", "UDP discovery failed and no fallback scheduler address was provided.");
+    while (g_running) {
+        char target_ip[CLIENT_IP_MAX_LEN];
+        int target_port = 0;
+        if (!_resolve_target(&ctx, target_ip, sizeof(target_ip), &target_port)) {
             return 1;
         }
-        strncpy(target_ip, ctx.fallback_ip, sizeof(target_ip) - 1);
-        target_ip[sizeof(target_ip) - 1] = '\0';
-        target_port = ctx.fallback_port;
-        log_line("CLIENT", "No discovery reply; using fallback %s:%d.", target_ip, target_port);
-    }
 
-    if (client__connect_and_login(&ctx, target_ip, target_port) != 0) {
-        return 1;
-    }
+        if (client__connect_and_login(&ctx, target_ip, target_port) != 0) {
+            if (!g_running) {
+                break;
+            }
+            sleep(1);
+            continue;
+        }
 
-    printf("[Client] Connected to Scheduler.\n");
-    fflush(stdout);
-
-    char buf[MSG_MAX_LEN];
-    while (recv_msg(&ctx.reader, buf, sizeof(buf)) == 1) {
-        if (strncmp(buf, "EVENT ", 6) == 0) {
-            printf("[Event] %s\n", buf + 6);
-            fflush(stdout);
+        _run_session(&ctx);
+        if (g_running) {
+            log_line("CLIENT", "Connection lost. Re-running discovery...");
         }
     }
 
-    log_line("CLIENT", "Disconnected from scheduler.");
-    client__close_connection(&ctx);
+    pthread_cond_destroy(&ctx.reply_cond);
+    pthread_mutex_destroy(&ctx.proto_mut);
+    pthread_mutex_destroy(&ctx.send_mut);
     return 0;
 }

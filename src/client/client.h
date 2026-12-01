@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include "../../include/msg.h"
@@ -11,19 +12,50 @@
 #define CLIENT_DISCOVERY_TIMEOUT_MS 2000
 
 typedef struct {
+    int job_id;
+    char bin[1024];
+    int cores;
+    int ram;
+    int time;
+    int prio;
+    int gpu;
+} ClientSubmitReq;
+
+typedef struct {
     char username[CLIENT_USERNAME_MAX_LEN + 1];
     bool has_cli_user;
+
     char fallback_ip[CLIENT_IP_MAX_LEN];
     int fallback_port;
     bool has_fallback;
+
     int discovery_port;
     int sock_fd;
     msg_reader_t reader;
+
+    pthread_mutex_t send_mut;
+    pthread_mutex_t proto_mut;
+    pthread_cond_t reply_cond;
+
+    bool connected;
+    bool awaiting_reply;
+    bool has_reply;
+    bool reply_is_nodes;
+    int nodes_expected;
+    int nodes_received;
+    char reply_line[MSG_MAX_LEN];
+    char nodes_lines[256][MSG_MAX_LEN];
 } ClientContext;
 
 bool client__is_valid_username(const char *name);
 int client__prompt_username(char *out, size_t out_cap);
 int client__parse_client_args(int argc, char **argv, ClientContext *ctx);
+
 int client__discover_scheduler(const ClientContext *ctx, char *out_ip, size_t ip_cap, int *out_port);
 int client__connect_and_login(ClientContext *ctx, const char *ip, int port);
 void client__close_connection(ClientContext *ctx);
+int client__start_reader(ClientContext *ctx, pthread_t *out_thread);
+void client__stop_reader(ClientContext *ctx, pthread_t thread);
+
+int client__parse_submit_args(int argc, char **argv, ClientSubmitReq *out_req);
+int client__handle_command_line(ClientContext *ctx, char *line);

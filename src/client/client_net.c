@@ -2,7 +2,6 @@
 #include "../../include/msg.h"
 #include "client.h"
 
-#include <pthread.h>
 #include <time.h>
 #include <stdarg.h>
 #include "../../include/utils.h"
@@ -23,7 +22,6 @@ static int _parse_ipv4_and_port(const char *reply, char *out_ip, size_t ip_cap, 
     if (sscanf(reply, "SCHEDULER %15s %d %c", ip_buf, &port, &extra) != 2) {
         return -1;
     }
-
     if (port < 1 || port > 65535) {
         return -1;
     }
@@ -32,7 +30,6 @@ static int _parse_ipv4_and_port(const char *reply, char *out_ip, size_t ip_cap, 
     if (inet_pton(AF_INET, ip_buf, &addr) != 1) {
         return -1;
     }
-
     if (strlen(ip_buf) >= ip_cap) {
         return -1;
     }
@@ -40,6 +37,70 @@ static int _parse_ipv4_and_port(const char *reply, char *out_ip, size_t ip_cap, 
     strcpy(out_ip, ip_buf);
     *out_port = port;
     return 0;
+}
+
+static void _route_incoming_line(ClientContext *ctx, const char *line) {
+    if (strncmp(line, "EVENT ", 6) == 0) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        printf("\r\033[K[Event] %s\n", line + 6);
+        fflush(stdout);
+        pthread_mutex_unlock(&ctx->proto_mut);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->proto_mut);
+    if (ctx->awaiting_reply) {
+        if (ctx->reply_is_nodes) {
+            if (ctx->nodes_received < ctx->nodes_expected && ctx->nodes_received < 256) {
+                snprintf(ctx->nodes_lines[ctx->nodes_received], MSG_MAX_LEN, "%s", line);
+                ctx->nodes_received++;
+            }
+            if (ctx->nodes_received >= ctx->nodes_expected || ctx->nodes_received >= 256) {
+                ctx->has_reply = true;
+                pthread_cond_signal(&ctx->reply_cond);
+            }
+        } else {
+            int expected_rows = 0;
+            if (sscanf(line, "WORKERS %d", &expected_rows) == 1 && expected_rows > 0) {
+                ctx->reply_is_nodes = true;
+                ctx->nodes_expected = expected_rows;
+                ctx->nodes_received = 0;
+            } else {
+                snprintf(ctx->reply_line, MSG_MAX_LEN, "%s", line);
+                ctx->has_reply = true;
+                pthread_cond_signal(&ctx->reply_cond);
+            }
+        }
+    }
+    pthread_mutex_unlock(&ctx->proto_mut);
+}
+
+static void *_reader_thread_fn(void *arg) {
+    ClientContext *ctx = (ClientContext *)arg;
+    char line[MSG_MAX_LEN];
+
+    while (1) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        bool active = ctx->connected;
+        pthread_mutex_unlock(&ctx->proto_mut);
+        if (!active) {
+            break;
+        }
+
+        int rc = recv_msg(&ctx->reader, line, sizeof(line));
+        if (rc != 1) {
+            pthread_mutex_lock(&ctx->proto_mut);
+            ctx->connected = false;
+            ctx->has_reply = true;
+            pthread_cond_broadcast(&ctx->reply_cond);
+            pthread_mutex_unlock(&ctx->proto_mut);
+            break;
+        }
+
+        _route_incoming_line(ctx, line);
+    }
+
+    return NULL;
 }
 
 int client__discover_scheduler(const ClientContext *ctx, char *out_ip, size_t ip_cap, int *out_port) {
@@ -152,13 +213,50 @@ int client__connect_and_login(ClientContext *ctx, const char *ip, int port) {
     }
 
     ctx->sock_fd = sock;
+    pthread_mutex_lock(&ctx->proto_mut);
+    ctx->connected = true;
+    ctx->awaiting_reply = false;
+    ctx->has_reply = false;
+    ctx->reply_is_nodes = false;
+    ctx->nodes_expected = 0;
+    ctx->nodes_received = 0;
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    printf("[Client] Connected to Scheduler.\n");
+    printf("Logged in as %s.\n", ctx->username);
+    fflush(stdout);
     return 0;
+}
+
+int client__start_reader(ClientContext *ctx, pthread_t *out_thread) {
+    if (pthread_create(out_thread, NULL, _reader_thread_fn, ctx) != 0) {
+        log_line("CLIENT", "Failed to start reader thread: %s", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+void client__stop_reader(ClientContext *ctx, pthread_t thread) {
+    pthread_mutex_lock(&ctx->proto_mut);
+    ctx->connected = false;
+    ctx->has_reply = true;
+    pthread_cond_broadcast(&ctx->reply_cond);
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    if (ctx->sock_fd >= 0) {
+        shutdown(ctx->sock_fd, SHUT_RD);
+    }
+    pthread_join(thread, NULL);
 }
 
 void client__close_connection(ClientContext *ctx) {
     if (!ctx) {
         return;
     }
+    pthread_mutex_lock(&ctx->proto_mut);
+    ctx->connected = false;
+    pthread_mutex_unlock(&ctx->proto_mut);
+
     if (ctx->sock_fd >= 0) {
         close(ctx->sock_fd);
         ctx->sock_fd = -1;
