@@ -40,7 +40,7 @@ bool client__is_valid_username(const char *name) {
     }
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)name[i];
-        if (!isalnum(c) && c != '_' && c != '.') {
+        if (!isalnum(c) && c != '_' && c != '.' && c != '-') {
             return false;
         }
     }
@@ -95,7 +95,7 @@ int client__prompt_username(char *out, size_t out_cap) {
             return 0;
         }
 
-        printf("Invalid username. Use 1-31 ASCII letters, digits, '_' or '.'.\n");
+        printf("Invalid username. Use 1-31 ASCII letters, digits, '_', '.' or '-'.\n");
     }
 }
 
@@ -135,7 +135,7 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
 
         if (strcmp(flag, "-user") == 0) {
             if (!client__is_valid_username(val)) {
-                fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_' or '.'.\n", val);
+                fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_', '.' or '-'.\n", val);
                 return -1;
             }
             strcpy(ctx->username, val);
