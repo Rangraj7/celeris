@@ -18,8 +18,8 @@
 #include "./job_table.h"
 #include "./job_queue.h"
 
-// lock order: queue->mut -> job_table->mut -> worker_vec_mut
-// client_vec_mut and socket mutexes are never held together with the above
+// lock order: {queue->mut | cs->mut | ws->mut} -> job_table->mut -> worker_vec_mut -> {cs->ref_mut | ws->ref_mut}
+// client_vec_mut and sched_mut are never held together with the above (client_vec_mut -> cs->ref_mut only)
 
 #define HEARTBEAT_INTERVAL_SEC 2.0
 #define HEARTBEAT_GRACE_SEC    0.5
@@ -58,6 +58,8 @@ typedef struct {
     int attempts;
     int perm_failed;
     char user[256];
+    ClientSock **log_subs;
+    size_t log_sub_count;
 } RescuedJob;
 
 void* discovery_thread(void* arg);
@@ -71,6 +73,9 @@ void run_fifo(void);
 void run_prio(void);
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
 void send_to_user(const char *user, const char *fmt, ...);
+void send_log_chunk_to_subs(ClientSock **subs, size_t count, int job_id, const char *data, size_t len);
+void send_log_end_to_subs(ClientSock **subs, size_t count, int job_id, JobState state);
+int handle_follow_request(ClientSock *cs, int client_id, const char *user, int job_id);
 void release_worker_resources(int worker_id, JobDispatch job);
 void check_worker_heartbeats(void);
 void rescue_worker_jobs(int worker_id);
@@ -159,8 +164,8 @@ void* discovery_thread(void* arg) {
             error("scheduler: recv error");
         }
         if (!strcmp(buf, "WORKER CON") || !strcmp(buf, "CLIENT CON")) {
-            char ip[INET_ADDRSTRLEN+1];
-            get_local_ip(ip, &saddr, sizeof(ip)-1);
+            char ip[INET_ADDRSTRLEN + 1];
+            get_local_ip(ip, &saddr, sizeof(ip));
             send_udp_msg(disc_sock, &saddr, slen, "SCHEDULER %s %d", ip, port);
         }
     }
@@ -335,8 +340,8 @@ void* handle_worker(void* arg) {
                 wakeup_scheduler();
             }
         } else if (tok != NULL && !strcmp(tok, "OUTPUT")) {
-            int job_id;
-            size_t nbytes;
+            int job_id = 0;
+            size_t nbytes = 0;
             if (sscanf(buf, "OUTPUT %d %zu", &job_id, &nbytes) == 2) {
                 char chunk[4096];
                 size_t rem = nbytes;
@@ -347,7 +352,12 @@ void* handle_worker(void* arg) {
                         disc = 1;
                         break;
                     }
-                    job_table_append_output(job_id, chunk, to_read);
+                    ClientSock **subs = NULL;
+                    size_t sub_count = 0;
+                    if (job_table_append_output_for_worker(job_id, worker_id, chunk, to_read,
+                                                           &subs, &sub_count) == 0 && sub_count > 0) {
+                        send_log_chunk_to_subs(subs, sub_count, job_id, chunk, to_read);
+                    }
                     rem -= to_read;
                 }
                 if (disc) break;
@@ -359,9 +369,13 @@ void* handle_worker(void* arg) {
                 if (parsed < 2 || peak_ram < 0) peak_ram = 0;
                 JobDispatch info;
                 int defer = 0;
-                if (job_table_finish_job(job_id, worker_id, COMPLETED, 0, NULL, peak_ram, &info, &defer) == 0) {
+                ClientSock **subs = NULL;
+                size_t sub_count = 0;
+                if (job_table_finish_job(job_id, worker_id, COMPLETED, 0, NULL, peak_ram,
+                                         &info, &defer, &subs, &sub_count) == 0) {
                     release_worker_resources(worker_id, info);
                     log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (Worker %d)", job_id, worker_id);
+                    send_log_end_to_subs(subs, sub_count, job_id, COMPLETED);
                     if (!defer) {
                         send_to_user(info.user, "EVENT Job %d COMPLETED successfully.", job_id);
                     }
@@ -377,9 +391,13 @@ void* handle_worker(void* arg) {
                 if (*reason == '\0') reason = "Unknown error";
                 JobDispatch info;
                 int defer = 0;
-                if (job_table_finish_job(job_id, worker_id, FAILED, exit_code, reason, peak_ram, &info, &defer) == 0) {
+                ClientSock **subs = NULL;
+                size_t sub_count = 0;
+                if (job_table_finish_job(job_id, worker_id, FAILED, exit_code, reason, peak_ram,
+                                         &info, &defer, &subs, &sub_count) == 0) {
                     release_worker_resources(worker_id, info);
                     log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Worker %d, %s)", job_id, worker_id, reason);
+                    send_log_end_to_subs(subs, sub_count, job_id, FAILED);
                     if (!defer) {
                         send_to_user(info.user, "EVENT Job %d FAILED. Reason: %s", job_id, reason);
                     }
@@ -445,6 +463,44 @@ void* handle_worker(void* arg) {
     return NULL;
 }
 
+int handle_follow_request(ClientSock *cs, int client_id, const char *user, int job_id) {
+    char *out_buf = NULL;
+    size_t out_len = 0;
+    int is_terminal = 0;
+    JobState state = INVALID;
+    int err = 0;
+    int found = 0;
+    pthread_mutex_lock(&cs->mut);
+    if (cs->closed || cs->fd < 0) {
+        pthread_mutex_unlock(&cs->mut);
+        return -1;
+    }
+    if (job_table_follow_job(job_id, client_id, cs, &out_buf, &out_len, &is_terminal, &state) == 0) {
+        found = 1;
+        if (send_msg(cs->fd, "FOLLOW %d %zu", job_id, out_len) < 0) {
+            err = 1;
+        } else if (out_len > 0 && send_bytes(cs->fd, out_buf, out_len) < 0) {
+            err = 1;
+        } else if (is_terminal) {
+            char state_str[32];
+            job_state_to_str(state, state_str);
+            if (send_msg(cs->fd, "LOG_END %d %s", job_id, state_str) < 0) {
+                err = 1;
+            }
+        }
+    } else {
+        if (send_msg(cs->fd, "ERROR Job %d not found", job_id) < 0) {
+            err = 1;
+        }
+    }
+    pthread_mutex_unlock(&cs->mut);
+    free(out_buf);
+    if (found && !err) {
+        log_line("SCHEDULER", "Client '%s' following Job %d logs", user, job_id);
+    }
+    return err ? -1 : 0;
+}
+
 void* handle_client(void* arg) {
     client_args_t* args = (client_args_t*)arg;
     int client_id = args->client_id;
@@ -463,30 +519,31 @@ void* handle_client(void* arg) {
         if (tok != NULL && !strcmp(tok, "SUBMIT")) {
             Job job;
             memset(&job, 0, sizeof(job));
-            sscanf(buf, "SUBMIT %1023s %d %d %d %d %d",
-                   job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu);
-            job.state = QUEUED;
-            job.queued_at = time(NULL);
-            strcpy(job.user, user);
-            int job_id = -1;
-            int added = submit_queued_job(&job, &job_id);
-            int err = 0;
-            pthread_mutex_lock(&cs->mut);
-            if (cs->closed || cs->fd < 0) {
-                err = 1;
-            } else if (added < 0) {
-                if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
-            } else {
-                if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
+            if (sscanf(buf, "SUBMIT %1023s %d %d %d %d %d",
+                       job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu) == 6) {
+                job.state = QUEUED;
+                job.queued_at = time(NULL);
+                strcpy(job.user, user);
+                int job_id = -1;
+                int added = submit_queued_job(&job, &job_id);
+                int err = 0;
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0) {
+                    err = 1;
+                } else if (added < 0) {
+                    if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
+                } else {
+                    if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+                if (added == 0) {
+                    log_line("SCHEDULER", "Job %d SUBMITTED by %s", job_id, user);
+                    wakeup_scheduler();
+                } else {
+                    log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
+                }
+                if (err) break;
             }
-            pthread_mutex_unlock(&cs->mut);
-            if (added == 0) {
-                log_line("SCHEDULER", "Job %d SUBMITTED by %s", job_id, user);
-                wakeup_scheduler();
-            } else {
-                log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
-            }
-            if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
             pthread_mutex_lock(&worker_vec_mut);
             size_t total = worker_vec->size;
@@ -522,7 +579,7 @@ void* handle_client(void* arg) {
             free(snap);
             if (err) break;
         } else if (tok != NULL && !strcmp(tok, "STATUS")) {
-            int job_id;
+            int job_id = 0;
             if (sscanf(buf, "STATUS %d", &job_id) == 1) {
                 JobStatus st;
                 int found = (job_table_get_status(job_id, &st) == 0);
@@ -551,8 +608,12 @@ void* handle_client(void* arg) {
                 if (err) break;
             }
         } else if (tok != NULL && !strcmp(tok, "LOGS")) {
-            int job_id;
-            if (sscanf(buf, "LOGS %d", &job_id) == 1) {
+            int job_id = 0;
+            char flag[16] = {0};
+            int parsed = sscanf(buf, "LOGS %d %15s", &job_id, flag);
+            if (parsed == 2 && !strcmp(flag, "-f")) {
+                if (handle_follow_request(cs, client_id, user, job_id) < 0) break;
+            } else if (parsed == 1) {
                 char *out_buf = NULL;
                 size_t out_len = 0;
                 int found = (job_table_copy_output(job_id, &out_buf, &out_len) == 0);
@@ -573,12 +634,24 @@ void* handle_client(void* arg) {
                 free(out_buf);
                 if (err) break;
             }
+        } else if (tok != NULL && !strcmp(tok, "FOLLOW")) {
+            int job_id = 0;
+            if (sscanf(buf, "FOLLOW %d", &job_id) == 1) {
+                if (handle_follow_request(cs, client_id, user, job_id) < 0) break;
+            }
+        } else if (tok != NULL && !strcmp(tok, "UNFOLLOW")) {
+            int job_id = 0;
+            if (sscanf(buf, "UNFOLLOW %d", &job_id) == 1) {
+                job_table_unfollow_job(job_id, client_id);
+            }
         } else if (tok != NULL && !strcmp(tok, "CANCEL")) {
-            int job_id;
+            int job_id = 0;
             if (sscanf(buf, "CANCEL %d", &job_id) == 1) {
                 JobState old_state = INVALID;
                 int target_worker_id = -1;
                 WorkerSock *target_ws = NULL;
+                ClientSock **log_subs = NULL;
+                size_t log_sub_count = 0;
                 char owner[256] = {0};
                 int cancelled = 0;
                 int found = 0;
@@ -602,10 +675,12 @@ void* handle_client(void* arg) {
                         }
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         cancelled = 1;
                     } else if (job->state == WAITING) {
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         cancelled = 1;
                     } else if (job->state == RUNNING) {
                         target_worker_id = job->worker_id;
@@ -614,6 +689,7 @@ void* handle_client(void* arg) {
                         job->cur_ram = 0;
                         job->running_notified = 0;
                         job->pending_finish = 0;
+                        job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         cancelled = 1;
                         pthread_mutex_lock(&worker_vec_mut);
                         for (size_t i = 0; i < worker_vec->size; i++) {
@@ -656,6 +732,7 @@ void* handle_client(void* arg) {
                         err = 1;
                     }
                     pthread_mutex_unlock(&cs->mut);
+                    send_log_end_to_subs(log_subs, log_sub_count, job_id, CANCELLED);
                     if (old_state == RUNNING) {
                         log_line("SCHEDULER", "Job %d RUNNING -> CANCELLED (kill sent, requested by %s)",
                                  job_id, user);
@@ -688,6 +765,7 @@ void* handle_client(void* arg) {
             }
         }
     }
+    job_table_unfollow_all(client_id);
     pthread_mutex_lock(&client_vec_mut);
     ClientSock *vec_cs = client_remove_by_id(client_vec, client_id);
     pthread_mutex_unlock(&client_vec_mut);
@@ -697,6 +775,42 @@ void* handle_client(void* arg) {
     client_sock_release(cs);
     log_line("SCHEDULER", "Client '%s' disconnected.", user);
     return NULL;
+}
+
+void send_log_chunk_to_subs(ClientSock **subs, size_t count, int job_id,
+                            const char *data, size_t len) {
+    if (!subs) return;
+    for (size_t i = 0; i < count; i++) {
+        ClientSock *cs = subs[i];
+        pthread_mutex_lock(&cs->mut);
+        if (!cs->closed && cs->fd >= 0) {
+            if (send_msg(cs->fd, "LOG_CHUNK %d %zu", job_id, len) < 0 ||
+                (len > 0 && send_bytes(cs->fd, data, len) < 0)) {
+                shutdown(cs->fd, SHUT_RDWR);
+            }
+        }
+        pthread_mutex_unlock(&cs->mut);
+        client_sock_release(cs);
+    }
+    free(subs);
+}
+
+void send_log_end_to_subs(ClientSock **subs, size_t count, int job_id, JobState state) {
+    if (!subs) return;
+    char state_str[32];
+    job_state_to_str(state, state_str);
+    for (size_t i = 0; i < count; i++) {
+        ClientSock *cs = subs[i];
+        pthread_mutex_lock(&cs->mut);
+        if (!cs->closed && cs->fd >= 0) {
+            if (send_msg(cs->fd, "LOG_END %d %s", job_id, state_str) < 0) {
+                shutdown(cs->fd, SHUT_RDWR);
+            }
+        }
+        pthread_mutex_unlock(&cs->mut);
+        client_sock_release(cs);
+    }
+    free(subs);
 }
 
 void send_to_user(const char *user, const char *fmt, ...) {
@@ -819,12 +933,15 @@ void rescue_worker_jobs(int worker_id) {
             RescuedJob *r = &rescued[rescued_count++];
             r->job_id = j->job_id;
             r->attempts = j->attempts;
+            r->log_subs = NULL;
+            r->log_sub_count = 0;
             snprintf(r->user, sizeof(r->user), "%s", j->user);
             if (j->attempts >= MAX_JOB_ATTEMPTS) {
                 j->state = FAILED_PERMANENT;
                 snprintf(j->fail_reason, sizeof(j->fail_reason),
                          "Worker %d died; exceeded retry limit (%d attempts)",
                          worker_id, MAX_JOB_ATTEMPTS);
+                job_detach_subscribers_locked(j, &r->log_subs, &r->log_sub_count);
                 r->perm_failed = 1;
             } else {
                 j->state = QUEUED;
@@ -847,6 +964,8 @@ void rescue_worker_jobs(int worker_id) {
         if (rescued[i].perm_failed) {
             log_line("SCHEDULER", "Job %d RUNNING -> LOST -> FAILED_PERMANENT (exceeded %d attempts)",
                      rescued[i].job_id, MAX_JOB_ATTEMPTS);
+            send_log_end_to_subs(rescued[i].log_subs, rescued[i].log_sub_count,
+                                 rescued[i].job_id, FAILED_PERMANENT);
             send_to_user(rescued[i].user,
                          "EVENT Job %d FAILED_PERMANENT (exceeded %d retry attempts).",
                          rescued[i].job_id, MAX_JOB_ATTEMPTS);
@@ -1146,8 +1265,11 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
         }
     }
     int failed = 0;
+    int aborted = 0;
     pthread_mutex_lock(&ws->mut);
-    if (ws->closed || ws->fd < 0) {
+    if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
+        aborted = 1;
+    } else if (ws->closed || ws->fd < 0) {
         failed = 1;
     } else if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s %zu",
                         job.job_id, job.bin, job.cores, job.ram,
@@ -1171,6 +1293,7 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
     pthread_mutex_unlock(&ws->mut);
     if (fp) fclose(fp);
     worker_sock_release(ws);
+    if (aborted) return;
     if (failed) {
         worker_send_failure(worker_id, job);
     } else if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
