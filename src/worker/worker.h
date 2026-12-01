@@ -68,6 +68,7 @@ typedef struct {
 
     pthread_t monitor_thread;
     bool monitor_stopping;
+    bool heartbeat_stopping;
 } WorkerContext;
 
 //doscovery.c
@@ -81,5 +82,9 @@ void stop_job_monitor(WorkerContext *ctx);
 void kill_all_jobs(WorkerContext *ctx);
 int send_worker_heartbeat(WorkerContext *ctx, double load);
 int cancel_job(WorkerContext *ctx, int job_id);
+
+double job_now(void);
+int begin_worker_drain(WorkerContext *ctx);
+bool worker_jobs_pending(WorkerContext *ctx);
 
 #endif

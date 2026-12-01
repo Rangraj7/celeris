@@ -20,6 +20,13 @@
 #include <poll.h>
 #include <signal.h>
 #include<pthread.h>
+volatile sig_atomic_t drain_requested = 0;
+
+//Signal handlers should only set a flag, not log or acquire mutexes.
+void request_drain_signal(int signum) {
+    (void)signum;
+    drain_requested = 1;
+}
 
 //send heartbeats even when main is waiting for messages
 void* send_heartbeats(void* arg) {
@@ -31,6 +38,13 @@ void* send_heartbeats(void* arg) {
     }
 
     while(1){
+        pthread_mutex_lock(&ctx->jobs_lock);
+        bool stopping = ctx->heartbeat_stopping;
+        pthread_mutex_unlock(&ctx->jobs_lock);
+
+        if (stopping) {
+            return NULL;
+        }
         double load = 0;
         if (getloadavg(&load, 1) != 1) {
             load = 0;
@@ -212,6 +226,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = request_drain_signal;
+    sigemptyset(&action.sa_mask);
+
+    if (sigaction(SIGINT, &action, NULL) != 0) {
+        log_line("WORKER", "Could not install SIGINT handler.");
+        return 1;
+    }
+
     if (!ctx.is_root) {
         log_line("WORKER", "Warning: not running as root; jobs will run without privilege-dropping.");
     }
@@ -222,11 +246,17 @@ int main(int argc, char **argv) {
 
     bool registered_before = false;
     while(1){
+        if (drain_requested) {
+            break;
+        }
         char scheduler_ip[64];
         int scheduler_port;
 
         //trying auto discovery first
         if (discover_scheduler(&ctx, scheduler_ip, &scheduler_port) != 0) {
+            if (drain_requested) {
+                break;
+            }
             if (!ctx.has_fallback) {
                 log_line("WORKER","Discovery failed and no fallback was provided.");
                 if (!registered_before) {
@@ -243,6 +273,9 @@ int main(int argc, char **argv) {
 
         //connect and receive worker ID
         if (connect_and_register(&ctx, scheduler_ip,scheduler_port, &ctx.reader) != 0) {
+            if (drain_requested) {
+                break;
+            }
             log_line("WORKER", "Connection or registration failed.");
             if (!registered_before) {
                 return 1;
@@ -256,6 +289,9 @@ int main(int argc, char **argv) {
         char tag[32];
         snprintf(tag, sizeof(tag), "WORKER %d", ctx.worker_id);
         log_line(tag, "Registered successfully. Waiting for jobs.");
+        pthread_mutex_lock(&ctx.jobs_lock);
+        ctx.heartbeat_stopping = false;
+        pthread_mutex_unlock(&ctx.jobs_lock);
         if (start_job_monitor(&ctx) != 0) {
             log_line(tag, "Could not start job monitor.");
             close(ctx.sched_fd);
@@ -273,52 +309,165 @@ int main(int argc, char **argv) {
         //For this part, just print received instructions
         //Receive job assignments and cancellation requests.
         char message[MSG_MAX_LEN];
+        char command[64];
 
-        while (recv_msg(&ctx.reader, message, sizeof(message)) == 1) {
-            if(strncmp(message, "JOB ", 4)==0){
-                if (handle_job_message(&ctx, message) != 0) {
-                    log_line(tag, "Could not receive or start job.");
-                    //A failed transfer may leave binary bytes; reconnect.
+        size_t command_length = 0;
+        bool command_too_long = false;
+        bool stdin_open = true;
+        bool draining = false;
+        bool drained = false;
+        double last_message = job_now();
+
+        while (1) {
+            if (drain_requested && !draining) {
+                if (begin_worker_drain(&ctx) != 0) {
+                    log_line(tag, "Could not notify scheduler about draining.");
                     break;
                 }
-            }else if(strncmp(message, "CANCEL ", 7)==0){
-                const char *text = message + 7;
-                char *end;
-                errno = 0;
 
-                long long job_id = strtoll(text, &end, 10);
+                draining = true;
+                last_message = job_now();
+                log_line(tag, "Draining initiated locally.");
+            }
 
-                if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
-                    log_line(tag, "Invalid CANCEL message: %s", message);
+            //recv_msg may already have buffered another complete message.
+            bool buffered_message = memchr(ctx.reader.data, '\n', ctx.reader.len) != NULL;
+
+            struct pollfd fds[2] = {
+                {ctx.sched_fd, POLLIN, 0},
+                {stdin_open ? STDIN_FILENO : -1, POLLIN, 0}
+            };
+
+            int ready = poll(fds, 2, buffered_message ? 0 : 200);
+
+            if (ready < 0) {
+                if (errno == EINTR) {
                     continue;
                 }
 
-                int result = cancel_job(&ctx, (int)job_id);
+                log_line(tag, "Could not poll worker inputs.");
+                break;
+            }
 
-                if (result < 0) {
-                    log_line(tag, "Could not cancel job %d.", (int)job_id);
+            if (buffered_message || (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                if (recv_msg(&ctx.reader, message, sizeof(message)) != 1) {
+                    drained = draining && !worker_jobs_pending(&ctx);
                     break;
                 }
 
-                if (result == 1) {
-                    log_line(tag, "Job %d is no longer running here.", (int)job_id);
+                if(strncmp(message, "JOB ", 4)==0){
+                    //An assignment already dispatched before DRAIN may still arrive.
+                    if (handle_job_message(&ctx, message) != 0) {
+                        log_line(tag, "Could not receive or start job.");
+                        break;
+                    }
+                }else if(strncmp(message, "CANCEL ", 7)==0){
+                    const char *text = message + 7;
+                    char *end;
+                    errno = 0;
+
+                    long long job_id = strtoll(text, &end, 10);
+
+                    if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
+                        log_line(tag, "Invalid CANCEL message: %s", message);
+                        continue;
+                    }
+
+                    int result = cancel_job(&ctx, (int)job_id);
+
+                    if (result < 0) {
+                        log_line(tag, "Could not cancel job %d.", (int)job_id);
+                        break;
+                    }
+
+                    if (result == 1) {
+                        log_line(tag, "Job %d is no longer running here.", (int)job_id);
+                    }
+                }else{
+                    log_line(tag, "Received: %s", message);
                 }
-            }else{
-                log_line(tag, "Received: %s", message);
+
+                last_message = job_now();
+            }
+
+            if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP))) {
+                char input[64];
+                ssize_t count = read(STDIN_FILENO, input, sizeof(input));
+
+                if (count == 0) {
+                    stdin_open = false;
+                } else if (count < 0) {
+                    if (errno != EINTR) {
+                        stdin_open = false;
+                    }
+                } else {
+                    for (ssize_t i=0; i<count; i++) {
+                        if (input[i] == '\n') {
+                            command[command_length] = '\0';
+
+                            if (!command_too_long && strcmp(command, "drain") == 0) {
+                                drain_requested = 1;
+                            }
+
+                            command_length = 0;
+                            command_too_long = false;
+                        } else if (input[i] != '\r') {
+                            if (command_length < sizeof(command) - 1) {
+                                command[command_length++] = input[i];
+                            } else {
+                                command_too_long = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (fds[1].revents & (POLLERR | POLLNVAL)) {
+                stdin_open = false;
+            }
+
+            //Allow already-dispatched messages a quiet interval before closing.
+            //An active slot also covers final output, result reporting and cleanup.
+            if (draining && !worker_jobs_pending(&ctx) && ctx.reader.len == 0 && job_now() - last_message >= 1.0) {
+                drained = true;
+                break;
             }
         }
-        log_line(tag, "Disconnected. Searching for scheduler again.");
+        pthread_mutex_lock(&ctx.jobs_lock);
+        ctx.heartbeat_stopping = true;
+        pthread_mutex_unlock(&ctx.jobs_lock);
 
-        //stop the sender before this socket is closed or replaced
-        shutdown(ctx.sched_fd, SHUT_RDWR);
+        //On unexpected disconnection, wake any sender blocked on the socket.
+        //On a completed drain, leave the socket open until senders have stopped.
+        if (!drained) {
+            shutdown(ctx.sched_fd, SHUT_RDWR);
+        }
+
         pthread_join(heartbeat_thread, NULL);
         stop_job_monitor(&ctx);
 
-        //monitor stopped, so cleanup cannot race with its wait4().
-        kill_all_jobs(&ctx);
+        if (!drained) {
+            //Connection failure still follows the existing kill/reap cleanup path.
+            kill_all_jobs(&ctx);
+        }
+
         close(ctx.sched_fd);
         ctx.sched_fd = -1;
         ctx.worker_id = -1;
+
+        if (drained) {
+            log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
+            break;
+        }
+
+        if (drain_requested) {
+            log_line(tag, "Connection lost while draining. Remaining jobs stopped; exiting.");
+            break;
+        }
+
+        log_line(tag, "Disconnected. Searching for scheduler again.");
     }
-    
+    pthread_mutex_destroy(&ctx.jobs_lock);
+    pthread_mutex_destroy(&ctx.send_lock);
+    return 0;
 }

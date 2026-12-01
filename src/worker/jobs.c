@@ -295,6 +295,19 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
     //The executed program must not inherit the scheduler connection.
     close(ctx->sched_fd);
 
+    //Jobs must not consume commands typed into the worker's terminal.
+    int input_fd = open("/dev/null", O_RDONLY);
+    if (input_fd < 0) {
+        _exit(126);
+    }
+    if (dup2(input_fd, STDIN_FILENO) < 0) {
+        close(input_fd);
+        _exit(126);
+    }
+    if (input_fd > STDERR_FILENO) {
+        close(input_fd);
+    }
+
     //Drop supplementary groups, then group ID, then user ID.
     if (ctx->is_root && (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0)) {
         write(STDERR_FILENO, "Privilege change failed\n", sizeof("Privilege change failed\n") - 1);
@@ -371,7 +384,7 @@ int launch_job(WorkerContext *ctx, ActiveJob *job, char *program, bool uploaded)
 
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
-    log_line(tag, "Started job %d (PID %ld).", job->job_id, (long)pid);
+    log_line(tag, "Job %d RUNNING (PID %ld).", job->job_id, (long)pid);
 
     return 0;
 }
@@ -427,6 +440,9 @@ int handle_job_message(WorkerContext *ctx, const char *message) {
     if (job == NULL) {
         return -1;
     }
+    char tag[32];
+    snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
+    log_line(tag, "Job %d ASSIGNED.", job->job_id);
 
     job->cores = request.cores;
     job->ram_mb = request.ram_mb;
@@ -589,6 +605,80 @@ int stream_job_output(WorkerContext *ctx, ActiveJob *job) {
     return 0;
 }
 
+void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t capacity) {
+    if (capacity == 0) {
+        return;
+    }
+
+    reason[0] = '\0';
+
+    //Explain actions taken by the worker before interpreting signal numbers.
+    if (job->cancelled) {
+        snprintf(reason, capacity, "Cancelled by scheduler");
+        return;
+    }
+
+    if (job->timed_out || (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)) {
+        snprintf(reason, capacity, "Wall-clock timeout exceeded (%ds limit)", job->time_limit_sec);
+        return;
+    }
+
+    if (job->ram_exceeded) {
+        snprintf(reason, capacity, "Memory limit exceeded (%dMB limit)", job->ram_mb);
+        return;
+    }
+
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+
+        if (code == 127) {
+            snprintf(reason, capacity, "Exited with code 127 (command not found or exec failed)");
+        } else if (code != 0) {
+            snprintf(reason, capacity, "Exited with code %d", code);
+        }
+
+        //An empty reason means successful completion.
+        return;
+    }
+
+    if (WIFSIGNALED(status)) {
+        int signal_number = WTERMSIG(status);
+        const char *description = "Unknown signal";
+
+        switch (signal_number) {
+            case SIGSEGV:
+                description = "SIGSEGV - Segmentation fault";
+                break;
+            case SIGFPE:
+                description = "SIGFPE - Arithmetic exception";
+                break;
+            case SIGABRT:
+                description = "SIGABRT - Aborted";
+                break;
+            case SIGILL:
+                description = "SIGILL - Illegal instruction";
+                break;
+            case SIGBUS:
+                description = "SIGBUS - Bus error";
+                break;
+            case SIGKILL:
+                description = "SIGKILL - Killed";
+                break;
+            case SIGTERM:
+                description = "SIGTERM - Termination requested";
+                break;
+            case SIGPIPE:
+                description = "SIGPIPE - Broken pipe";
+                break;
+        }
+
+        snprintf(reason, capacity, "Terminated by signal %d (%s)", signal_number, description);
+        return;
+    }
+
+    snprintf(reason, capacity, "Unknown termination status");
+}
+
 void *monitor_jobs(void *arg) {
     WorkerContext *ctx = arg;
 
@@ -699,22 +789,14 @@ void *monitor_jobs(void *arg) {
             }
 
             int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-            char reason[100] = "";
-
-            if (job->timed_out) {
-                strcpy(reason, "Wall-clock timeout exceeded");
-            } else if (job->ram_exceeded) {
-                strcpy(reason, "Memory limit exceeded");
-            } else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) {
-                strcpy(reason, "CPU time limit exceeded");
-            } else if (WIFSIGNALED(status)) {
-                snprintf(reason, sizeof(reason), "Terminated by signal %d", WTERMSIG(status));
-            } else if (exit_code != 0) {
-                snprintf(reason, sizeof(reason), "Exited with code %d", exit_code);
-            }
+            char reason[160];
+            get_job_diagnosis(job, status, reason, sizeof(reason));
 
             //The scheduler already marked a cancelled job CANCELLED.
             //Do not report it as a normal completion or failure.
+            char tag[32];
+            snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
+
             if (!cancelled) {
                 char header[256];
 
@@ -727,8 +809,14 @@ void *monitor_jobs(void *arg) {
                 if (send_job_message(ctx, header, NULL, 0) != 0) {
                     return NULL;
                 }
+
+                if (reason[0] == '\0') {
+                    log_line(tag, "Job %d COMPLETED.", job->job_id);
+                } else {
+                    log_line(tag, "Job %d FAILED. Diagnosis: %s", job->job_id, reason);
+                }
             } else {
-                log_line("WORKER", "Job %d cancelled and reaped.", job->job_id);
+                log_line(tag, "Job %d CANCELLED. Process reaped.", job->job_id);
             }
 
             close(job->output_fd);
@@ -822,4 +910,31 @@ int send_worker_heartbeat(WorkerContext *ctx, double load) {
 
     pthread_mutex_unlock(&ctx->jobs_lock);
     return send_job_message(ctx, message, NULL, 0);
+}
+
+int begin_worker_drain(WorkerContext *ctx) {
+    //Use the existing send lock so DRAIN cannot interrupt an output payload.
+    if (send_job_message(ctx, "DRAIN", NULL, 0) != 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&ctx->jobs_lock);
+    ctx->state = WORKER_DRAINING;
+    pthread_mutex_unlock(&ctx->jobs_lock);
+
+    return 0;
+}
+
+bool worker_jobs_pending(WorkerContext *ctx) {
+    pthread_mutex_lock(&ctx->jobs_lock);
+
+    for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+        if (ctx->jobs[i].active) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return true;
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->jobs_lock);
+    return false;
 }
