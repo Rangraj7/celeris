@@ -30,6 +30,9 @@ typedef struct {
     int free_ram;
     int free_gpu;
     int jobs;
+    double cpu_load;
+    int missed_heartbeats;
+    double last_heartbeat;
     WorkerState state;
     WorkerSock *sock;
 } Worker;
@@ -50,6 +53,15 @@ static inline void worker_sock_retain(WorkerSock *ws) {
     pthread_mutex_lock(&ws->ref_mut);
     ws->refcount++;
     pthread_mutex_unlock(&ws->ref_mut);
+}
+
+static inline void worker_sock_shutdown(WorkerSock *ws) {
+    if (!ws) return;
+    pthread_mutex_lock(&ws->mut);
+    if (!ws->closed && ws->fd >= 0) {
+        shutdown(ws->fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&ws->mut);
 }
 
 static inline void worker_sock_close(WorkerSock *ws) {
