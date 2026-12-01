@@ -1,5 +1,8 @@
 #pragma once
 
+#include <pthread.h>
+#include <time.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 

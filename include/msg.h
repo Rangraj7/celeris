@@ -49,7 +49,7 @@ static inline void msg_nosigpipe_(int sock) {
 }
 
 // Maximum message length, including the terminating '\n'.
-#define MSG_MAX_LEN 1024
+#define MSG_MAX_LEN 4096
 
 // Per-connection receive buffer. TCP is a byte stream, so one recv() can return
 // part of a message or several messages; this keeps leftover bytes between calls.
