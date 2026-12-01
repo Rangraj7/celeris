@@ -5,6 +5,7 @@
 #include"../../include/msg.h"
 
 #define DEFAULT_DISCOVERY_PORT 9999
+#define MAX_ACTIVE_JOBS 64
 
 typedef enum {
     WORKER_ALIVE,
@@ -12,6 +13,33 @@ typedef enum {
     WORKER_DEAD,
     WORKER_DRAINING
 } WorkerState;
+
+typedef struct {
+    int job_id;
+    pid_t pid;
+    bool active;
+    bool finished;
+
+    int cores;
+    int ram_mb;
+    int time_limit_sec;
+    int gpu;
+
+    char work_dir[256];
+    char output_path[300];
+    int output_fd;
+    off_t output_offset;
+
+    double start_time;
+    double last_output;
+    bool timed_out;
+    bool ram_exceeded;
+
+    int cur_ram;
+    int peak_ram;
+    long page_faults;
+    double cpu_time;
+} ActiveJob;
 
 typedef struct {
     int worker_id; /* -1 until registered with scheduler */
@@ -30,9 +58,26 @@ typedef struct {
     int discovery_port;
     int sched_fd;
     msg_reader_t reader; //buffers incoming TCP data
+
+    /* Concurrency and running jobs */
+    pthread_mutex_t send_lock;
+    pthread_mutex_t jobs_lock;
+    ActiveJob jobs[MAX_ACTIVE_JOBS];
+    int active_jobs;
+
+    pthread_t monitor_thread;
+    bool monitor_stopping;
 } WorkerContext;
 
+//doscovery.c
 int discover_scheduler(WorkerContext *ctx,char *scheduler_ip,int *scheduler_port);
 int connect_and_register(WorkerContext *ctx,char *ip,int port,msg_reader_t *reader);
+
+//jobs.c
+int handle_job_message(WorkerContext *ctx, const char *message);
+int start_job_monitor(WorkerContext *ctx);
+void stop_job_monitor(WorkerContext *ctx);
+void kill_all_jobs(WorkerContext *ctx);
+int send_worker_heartbeat(WorkerContext *ctx, double load);
 
 #endif

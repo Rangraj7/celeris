@@ -42,8 +42,8 @@ void* send_heartbeats(void* arg) {
         if (load < 0) {
             load = 0;
         }
-        //no jobs run yet, so the running job count is 0
-        if (send_msg(sock, "HEARTBEAT %.2f %d", load, 0) < 0) {
+        //Send actual running jobs and their usage using the shared send lock.
+        if (send_worker_heartbeat(ctx, load) < 0) {
             //wake main if it is waiting in recv_msg()
             shutdown(sock, SHUT_RDWR);
             return NULL;
@@ -201,6 +201,16 @@ int main(int argc, char **argv) {
                 "-cores <num> -ram <MB> [-gpu <num>] [-discovery-port <port>]\n");
         return 1;
     }
+    //Initialize after parse_args(), because parse_args clears ctx.
+    if (pthread_mutex_init(&ctx.send_lock, NULL) != 0) {
+        fprintf(stderr, "Could not initialize send lock.\n");
+        return 1;
+    }
+    if (pthread_mutex_init(&ctx.jobs_lock, NULL) != 0) {
+        pthread_mutex_destroy(&ctx.send_lock);
+        fprintf(stderr, "Could not initialize jobs lock.\n");
+        return 1;
+    }
 
     if (!ctx.is_root) {
         log_line("WORKER", "Warning: not running as root; jobs will run without privilege-dropping.");
@@ -246,6 +256,11 @@ int main(int argc, char **argv) {
         char tag[32];
         snprintf(tag, sizeof(tag), "WORKER %d", ctx.worker_id);
         log_line(tag, "Registered successfully. Waiting for jobs.");
+        if (start_job_monitor(&ctx) != 0) {
+            log_line(tag, "Could not start job monitor.");
+            close(ctx.sched_fd);
+            return 1;
+        }
         pthread_t heartbeat_thread;
         if (pthread_create(&heartbeat_thread, NULL, send_heartbeats, &ctx) != 0) {
             log_line(tag, "Could not start heartbeat thread.");
@@ -256,13 +271,23 @@ int main(int argc, char **argv) {
         //For this part, just print received instructions
         char message[MSG_MAX_LEN];
         while (recv_msg(&ctx.reader, message, sizeof(message)) == 1) {
-            log_line(tag, "Received: %s", message);
+            if(strncmp(message,"JOB ",4)==0){
+                if (handle_job_message(&ctx, message) != 0) {
+                    log_line(tag, "Could not receive or start job.");
+                    //failed transfer may leave binary bytes on the socket, reconnect rather than reading those bytes as commands.
+                    break;
+                }
+            }else log_line(tag, "Received: %s", message);
         }
         log_line(tag, "Disconnected. Searching for scheduler again.");
 
         //stop the sender before this socket is closed or replaced
         shutdown(ctx.sched_fd, SHUT_RDWR);
         pthread_join(heartbeat_thread, NULL);
+        stop_job_monitor(&ctx);
+
+        //monitor stopped, so cleanup cannot race with its wait4().
+        kill_all_jobs(&ctx);
         close(ctx.sched_fd);
         ctx.sched_fd = -1;
         ctx.worker_id = -1;
