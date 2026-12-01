@@ -295,6 +295,19 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
     //The executed program must not inherit the scheduler connection.
     close(ctx->sched_fd);
 
+    //Jobs must not consume commands typed into the worker's terminal.
+    int input_fd = open("/dev/null", O_RDONLY);
+    if (input_fd < 0) {
+        _exit(126);
+    }
+    if (dup2(input_fd, STDIN_FILENO) < 0) {
+        close(input_fd);
+        _exit(126);
+    }
+    if (input_fd > STDERR_FILENO) {
+        close(input_fd);
+    }
+
     //Drop supplementary groups, then group ID, then user ID.
     if (ctx->is_root && (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0)) {
         write(STDERR_FILENO, "Privilege change failed\n", sizeof("Privilege change failed\n") - 1);
@@ -822,4 +835,31 @@ int send_worker_heartbeat(WorkerContext *ctx, double load) {
 
     pthread_mutex_unlock(&ctx->jobs_lock);
     return send_job_message(ctx, message, NULL, 0);
+}
+
+int begin_worker_drain(WorkerContext *ctx) {
+    //Use the existing send lock so DRAIN cannot interrupt an output payload.
+    if (send_job_message(ctx, "DRAIN", NULL, 0) != 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&ctx->jobs_lock);
+    ctx->state = WORKER_DRAINING;
+    pthread_mutex_unlock(&ctx->jobs_lock);
+
+    return 0;
+}
+
+bool worker_jobs_pending(WorkerContext *ctx) {
+    pthread_mutex_lock(&ctx->jobs_lock);
+
+    for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+        if (ctx->jobs[i].active) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return true;
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->jobs_lock);
+    return false;
 }
