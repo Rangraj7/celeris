@@ -35,7 +35,7 @@ typedef struct {
     char user[256];
     time_t queued_at;
     JobState state;
-    int worker_id; // -1 when not assigned
+    int worker_id;
     int exit_code;
     int attempts;
     int running_notified;
@@ -45,20 +45,37 @@ typedef struct {
     long page_faults;
     double cpu_time;
     char fail_reason[256];
-    char *output; // sliding buffer keeping up to last 64 KB
+    char *output;
     size_t output_len;
     size_t output_cap;
     LogSubscriber *subscribers;
     size_t sub_count;
     size_t sub_cap;
+    int group_id;
+    int *deps;
+    size_t dep_count;
+    int preemptible;
+    int held_by_job_id;
+    char bin_hash[65];
+    int is_path_cmd;
+    char *ckpt_data;
+    size_t ckpt_size;
+    int ckpt_num;
+    time_t ckpt_time;
+    int migrating;
+    int migrate_exclude_worker;
 } Job;
 
 typedef struct {
     int job_id;
     char bin[1024];
+    char bin_hash[65];
+    int is_path_cmd;
     int cores, ram, time, gpu;
     int attempt;
     char user[256];
+    char *ckpt_data;
+    size_t ckpt_size;
 } JobDispatch;
 
 typedef struct {
@@ -76,8 +93,14 @@ typedef struct {
 } JobStatus;
 
 typedef struct {
+    int ckpt_num;
+    size_t size_bytes;
+    long age_sec;
+} JobCkptStatus;
+
+typedef struct {
     pthread_mutex_t mut;
-    Job **entries; // index = job_id - 1
+    Job **entries;
     size_t size;
     size_t capacity;
 } JobTable;
@@ -110,9 +133,13 @@ static inline int get_priority(const Job *job, time_t now) {
 
 static inline JobDispatch job_make_dispatch(const Job *job) {
     JobDispatch d;
+    memset(&d, 0, sizeof(d));
     d.job_id = job->job_id;
     memcpy(d.bin, job->bin, sizeof(d.bin));
     d.bin[sizeof(d.bin) - 1] = '\0';
+    memcpy(d.bin_hash, job->bin_hash, sizeof(d.bin_hash));
+    d.bin_hash[sizeof(d.bin_hash) - 1] = '\0';
+    d.is_path_cmd = job->is_path_cmd;
     d.cores = job->cores;
     d.ram = job->ram;
     d.time = job->time;
@@ -120,7 +147,35 @@ static inline JobDispatch job_make_dispatch(const Job *job) {
     d.attempt = job->attempts;
     memcpy(d.user, job->user, sizeof(d.user));
     d.user[sizeof(d.user) - 1] = '\0';
+    d.ckpt_data = NULL;
+    d.ckpt_size = 0;
     return d;
+}
+
+static inline void job_dispatch_copy_ckpt_locked(JobDispatch *d, const Job *job) {
+    if (!d || !job || !job->ckpt_data || job->ckpt_size == 0) return;
+    d->ckpt_data = (char *)malloc(job->ckpt_size);
+    if (!d->ckpt_data) error("scheduler: malloc error");
+    memcpy(d->ckpt_data, job->ckpt_data, job->ckpt_size);
+    d->ckpt_size = job->ckpt_size;
+}
+
+static inline void job_dispatch_free(JobDispatch *d) {
+    if (!d) return;
+    free(d->ckpt_data);
+    d->ckpt_data = NULL;
+    d->ckpt_size = 0;
+}
+
+static inline void job_set_deps_locked(Job *j, const int *deps, size_t count) {
+    free(j->deps);
+    j->deps = NULL;
+    j->dep_count = 0;
+    if (!deps || count == 0) return;
+    j->deps = (int *)malloc(count * sizeof(int));
+    if (!j->deps) error("scheduler: malloc error");
+    memcpy(j->deps, deps, count * sizeof(int));
+    j->dep_count = count;
 }
 
 static inline void init_job_table(void) {
@@ -133,13 +188,11 @@ static inline void init_job_table(void) {
     pthread_mutex_init(&job_table->mut, NULL);
 }
 
-// Must hold job_table->mut
 static inline Job *job_table_get_locked(int job_id) {
     if (job_id <= 0 || (size_t)job_id > job_table->size) return NULL;
     return job_table->entries[job_id - 1];
 }
 
-// Must hold job_table->mut
 static inline Job *job_table_insert_locked(const Job *tmpl) {
     if (job_table->size == job_table->capacity) {
         size_t new_cap = job_table->capacity * 2;
@@ -165,11 +218,19 @@ static inline Job *job_table_insert_locked(const Job *tmpl) {
     j->subscribers = NULL;
     j->sub_count = 0;
     j->sub_cap = 0;
+    j->deps = NULL;
+    j->dep_count = 0;
+    j->held_by_job_id = 0;
+    j->ckpt_data = NULL;
+    j->ckpt_size = 0;
+    j->ckpt_num = 0;
+    j->ckpt_time = 0;
+    j->migrating = 0;
+    j->migrate_exclude_worker = -1;
     job_table->entries[job_table->size++] = j;
     return j;
 }
 
-// Must hold job_table->mut
 static inline void job_table_update_telemetry_locked(int job_id, int worker_id,
                                                      int cur_ram, long page_faults,
                                                      double cpu_time) {
@@ -186,7 +247,45 @@ static inline void job_table_update_telemetry_locked(int job_id, int worker_id,
     j->cpu_time = cpu_time;
 }
 
-// Must hold job_table->mut
+static inline int job_table_save_checkpoint(int job_id, int worker_id,
+                                            char *data, size_t size) {
+    int ckpt_num = -1;
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (j && j->state == RUNNING && j->worker_id == worker_id) {
+        free(j->ckpt_data);
+        j->ckpt_data = data;
+        j->ckpt_size = size;
+        j->ckpt_num++;
+        j->ckpt_time = time(NULL);
+        ckpt_num = j->ckpt_num;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return ckpt_num;
+}
+
+static inline int job_table_get_ckpt_status(int job_id, JobCkptStatus *out) {
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    if (j->ckpt_num > 0) {
+        long age = (long)(time(NULL) - j->ckpt_time);
+        if (age < 0) age = 0;
+        out->ckpt_num = j->ckpt_num;
+        out->size_bytes = j->ckpt_size;
+        out->age_sec = age;
+    } else {
+        out->ckpt_num = 0;
+        out->size_bytes = 0;
+        out->age_sec = 0;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
+}
+
 static inline void job_add_subscriber_locked(Job *j, int client_id, ClientSock *cs) {
     for (size_t i = 0; i < j->sub_count; i++) {
         if (j->subscribers[i].client_id == client_id) return;
@@ -204,7 +303,6 @@ static inline void job_add_subscriber_locked(Job *j, int client_id, ClientSock *
     j->sub_count++;
 }
 
-// Must hold job_table->mut. Retains each returned ClientSock*; caller must release and free.
 static inline void job_snapshot_subscribers_locked(const Job *j,
                                                    ClientSock ***out_socks,
                                                    size_t *out_count) {
@@ -224,7 +322,6 @@ static inline void job_snapshot_subscribers_locked(const Job *j,
     *out_count = j->sub_count;
 }
 
-// Must hold job_table->mut. Transfers ownership of retained ClientSock* refs to caller.
 static inline void job_detach_subscribers_locked(Job *j,
                                                  ClientSock ***out_socks,
                                                  size_t *out_count) {
@@ -256,8 +353,6 @@ static inline void job_detach_subscribers_locked(Job *j,
     j->sub_cap = 0;
 }
 
-// Appends output only if the job is still RUNNING on worker_id, and snapshots log subscribers.
-// Caller must release each sock in *out_subs and free(*out_subs).
 static inline int job_table_append_output_for_worker(int job_id, int worker_id,
                                                      const char *data, size_t len,
                                                      ClientSock ***out_subs,
@@ -344,7 +439,6 @@ static inline int job_table_get_status(int job_id, JobStatus *out) {
     return 0;
 }
 
-// Caller must free(*out_buf).
 static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_len) {
     pthread_mutex_lock(&job_table->mut);
     Job *j = job_table_get_locked(job_id);
@@ -370,9 +464,6 @@ static inline int job_table_copy_output(int job_id, char **out_buf, size_t *out_
     return 0;
 }
 
-// Atomically snapshots buffered output and subscribes client if job is non-terminal.
-// Caller must hold cs->mut so initial snapshot precedes any forwarded LOG_CHUNK/LOG_END.
-// Caller must free(*out_buf).
 static inline int job_table_follow_job(int job_id, int client_id, ClientSock *cs,
                                        char **out_buf, size_t *out_len,
                                        int *out_terminal, JobState *out_state) {
@@ -475,6 +566,8 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
     }
     j->state = final_state;
     j->exit_code = exit_code;
+    j->migrating = 0;
+    j->migrate_exclude_worker = -1;
     if (peak_ram > j->peak_ram) {
         j->peak_ram = peak_ram;
     }
@@ -496,7 +589,6 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
     return 0;
 }
 
-// Returns 1 if this (worker_id, attempt) is still RUNNING and should be dispatched.
 static inline int job_table_is_dispatch_active(int job_id, int worker_id, int attempt) {
     int ok = 0;
     pthread_mutex_lock(&job_table->mut);
@@ -508,8 +600,6 @@ static inline int job_table_is_dispatch_active(int job_id, int worker_id, int at
     return ok;
 }
 
-// Returns 1 if this (worker_id, attempt) is still active (or awaiting deferred finish),
-// 0 if the job was already rescued/requeued/cancelled/failed-permanent.
 static inline int job_table_should_notify_running(int job_id, int worker_id, int attempt) {
     int ok = 0;
     pthread_mutex_lock(&job_table->mut);
@@ -522,7 +612,6 @@ static inline int job_table_should_notify_running(int job_id, int worker_id, int
     return ok;
 }
 
-// Returns 1 if a deferred completion/failure event should be sent now, 0 otherwise.
 static inline int job_table_mark_running_notified(int job_id, int worker_id, int attempt,
                                                   JobState *out_final_state,
                                                   char *out_reason, size_t reason_cap) {

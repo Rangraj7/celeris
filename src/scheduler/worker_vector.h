@@ -37,6 +37,7 @@ static inline void free_worker_vector(WorkerVector* vec) {
             worker_sock_close(vec->workers[i].sock);
             worker_sock_release(vec->workers[i].sock);
         }
+        worker_cache_clear(&vec->workers[i]);
     }
     free(vec->workers);
     free(vec);

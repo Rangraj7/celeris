@@ -226,6 +226,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (pthread_cond_init(&ctx.jobs_changed, NULL) != 0) {
+        pthread_mutex_destroy(&ctx.jobs_lock);
+        pthread_mutex_destroy(&ctx.send_lock);
+        fprintf(stderr, "Could not initialize job condition variable.\n");
+        return 1;
+    }
+
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = request_drain_signal;
@@ -244,6 +251,10 @@ int main(int argc, char **argv) {
 
     log_line("WORKER", "Initialized (Cores: %d, RAM: %dMB, GPU: %d, Discovery UDP: %d)",ctx.cores, ctx.ram_mb, ctx.gpu, ctx.discovery_port);
 
+    if (wcache_init(&ctx.cache)!=0) {
+        log_line("WORKER","Could not initialize cache; check OSN_CACHE_DIR and OSN_CACHE_SIZE_MB.");
+        return 1;
+    }
     bool registered_before = false;
     while(1){
         if (drain_requested) {
@@ -281,6 +292,15 @@ int main(int argc, char **argv) {
                 return 1;
             }
             log_line("WORKER", "Retrying connection in 1 second...");
+            sleep(1);
+            continue;
+        }
+        //Previous jobs have been stopped before reconnecting, so a rescan is safe.
+        if ((registered_before && wcache_scan_dir(&ctx.cache)!=0) || send_cache_list(&ctx,1)!=0) {
+            close(ctx.sched_fd);
+            ctx.sched_fd=-1;
+            ctx.worker_id=-1;
+            if (!registered_before) return 1;
             sleep(1);
             continue;
         }
@@ -355,38 +375,34 @@ int main(int argc, char **argv) {
                     break;
                 }
 
-                if(strncmp(message, "JOB ", 4)==0){
+                                if(strncmp(message, "JOB ", 4)==0 || strncmp(message, "JOB_CACHED ", 11)==0){
                     //An assignment already dispatched before DRAIN may still arrive.
                     if (handle_job_message(&ctx, message) != 0) {
                         log_line(tag, "Could not receive or start job.");
                         break;
                     }
-                }else if(strncmp(message, "CANCEL ", 7)==0){
-                    const char *text = message + 7;
+                }else if(strncmp(message, "CANCEL ", 7)==0 || strncmp(message, "PREEMPT ", 8)==0){
+                    bool preempting = strncmp(message, "PREEMPT ", 8)==0;
+                    const char *action_name = preempting ? "PREEMPT" : "CANCEL";
+                    const char *text = message + (preempting ? 8 : 7);
                     char *end;
                     errno = 0;
-
                     long long job_id = strtoll(text, &end, 10);
-
                     if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
-                        log_line(tag, "Invalid CANCEL message: %s", message);
+                        log_line(tag, "Invalid %s message: %s", action_name, message);
                         continue;
                     }
-
-                    int result = cancel_job(&ctx, (int)job_id);
-
+                    int result = preempting ? preempt_job(&ctx, (int)job_id) : cancel_job(&ctx, (int)job_id);
                     if (result < 0) {
-                        log_line(tag, "Could not cancel job %d.", (int)job_id);
+                        log_line(tag, "Could not process %s for job %d.", action_name, (int)job_id);
                         break;
                     }
-
                     if (result == 1) {
                         log_line(tag, "Job %d is no longer running here.", (int)job_id);
                     }
                 }else{
                     log_line(tag, "Received: %s", message);
                 }
-
                 last_message = job_now();
             }
 
@@ -467,6 +483,8 @@ int main(int argc, char **argv) {
 
         log_line(tag, "Disconnected. Searching for scheduler again.");
     }
+    wcache_destroy(&ctx.cache);
+    pthread_cond_destroy(&ctx.jobs_changed);
     pthread_mutex_destroy(&ctx.jobs_lock);
     pthread_mutex_destroy(&ctx.send_lock);
     return 0;
