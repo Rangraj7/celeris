@@ -153,6 +153,9 @@ static void _reset_reply_state_locked(ClientContext *ctx) {
     ctx->reply_is_nodes = false;
     ctx->nodes_expected = 0;
     ctx->nodes_received = 0;
+    ctx->reply_is_crons = false;
+    ctx->crons_expected = 0;
+    ctx->crons_received = 0;
     ctx->reply_is_logs = false;
     ctx->logs_job_id = 0;
     ctx->logs_nbytes = 0;
@@ -161,6 +164,7 @@ static void _reset_reply_state_locked(ClientContext *ctx) {
     ctx->reply_line[0] = '\0';
 }
 
+/* Lock hierarchy: proto_mut -> follow_mut. Never lock proto_mut while holding follow_mut. */
 static void _mark_disconnect_locked(ClientContext *ctx) {
     ctx->connected = false;
     ctx->reply_failed = true;
@@ -190,6 +194,40 @@ static int _read_raw_payload(ClientContext *ctx, size_t nbytes, char **out_paylo
     payload[nbytes] = '\0';
     *out_payload = payload;
     return 0;
+}
+
+static void _route_follow_payload_frame(ClientContext *ctx, int jid, unsigned long long nbytes_ull,
+                                       bool initial_follow) {
+    size_t nbytes = (size_t)nbytes_ull;
+    char *payload = NULL;
+    if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        _mark_disconnect_locked(ctx);
+        pthread_mutex_unlock(&ctx->proto_mut);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->follow_mut);
+    bool matches_follow = ctx->follow_active && (ctx->follow_job_id == jid);
+    if (matches_follow) {
+        _push_follow_item_locked(ctx, CLIENT_STREAM_CHUNK, payload, nbytes, NULL);
+        payload = NULL;
+    }
+    pthread_mutex_unlock(&ctx->follow_mut);
+    free(payload);
+
+    if (initial_follow) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        if (ctx->awaiting_reply) {
+            ctx->reply_is_logs = true;
+            ctx->logs_job_id = jid;
+            ctx->logs_nbytes = 0;
+            ctx->logs_data = NULL;
+            ctx->has_reply = true;
+            pthread_cond_signal(&ctx->reply_cond);
+        }
+        pthread_mutex_unlock(&ctx->proto_mut);
+    }
 }
 
 static void _route_incoming_line(ClientContext *ctx, const char *line) {
@@ -234,54 +272,12 @@ static void _route_incoming_line(ClientContext *ctx, const char *line) {
     }
 
     if (sscanf(line, "FOLLOW %d %llu", &jid, &nbytes_ull) == 2) {
-        size_t nbytes = (size_t)nbytes_ull;
-        char *payload = NULL;
-        if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
-            pthread_mutex_lock(&ctx->proto_mut);
-            _mark_disconnect_locked(ctx);
-            pthread_mutex_unlock(&ctx->proto_mut);
-            return;
-        }
-
-        pthread_mutex_lock(&ctx->follow_mut);
-        bool matches_follow = ctx->follow_active && (ctx->follow_job_id == jid);
-        if (matches_follow) {
-            _push_follow_item_locked(ctx, CLIENT_STREAM_CHUNK, payload, nbytes, NULL);
-            payload = NULL;
-        }
-        pthread_mutex_unlock(&ctx->follow_mut);
-        free(payload);
-
-        pthread_mutex_lock(&ctx->proto_mut);
-        if (ctx->awaiting_reply) {
-            ctx->reply_is_logs = true;
-            ctx->logs_job_id = jid;
-            ctx->logs_nbytes = 0;
-            ctx->logs_data = NULL;
-            ctx->has_reply = true;
-            pthread_cond_signal(&ctx->reply_cond);
-        }
-        pthread_mutex_unlock(&ctx->proto_mut);
+        _route_follow_payload_frame(ctx, jid, nbytes_ull, true);
         return;
     }
 
     if (sscanf(line, "LOG_CHUNK %d %llu", &jid, &nbytes_ull) == 2) {
-        size_t nbytes = (size_t)nbytes_ull;
-        char *payload = NULL;
-        if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
-            pthread_mutex_lock(&ctx->proto_mut);
-            _mark_disconnect_locked(ctx);
-            pthread_mutex_unlock(&ctx->proto_mut);
-            return;
-        }
-
-        pthread_mutex_lock(&ctx->follow_mut);
-        if (ctx->follow_active && ctx->follow_job_id == jid) {
-            _push_follow_item_locked(ctx, CLIENT_STREAM_CHUNK, payload, nbytes, NULL);
-            payload = NULL;
-        }
-        pthread_mutex_unlock(&ctx->follow_mut);
-        free(payload);
+        _route_follow_payload_frame(ctx, jid, nbytes_ull, false);
         return;
     }
 
@@ -327,12 +323,29 @@ static void _route_incoming_line(ClientContext *ctx, const char *line) {
                 ctx->has_reply = true;
                 pthread_cond_signal(&ctx->reply_cond);
             }
+        } else if (ctx->reply_is_crons) {
+            if (ctx->crons_received < ctx->crons_expected && ctx->crons_received < CLIENT_MAX_CRONS_ROWS) {
+                snprintf(ctx->crons_lines[ctx->crons_received], MSG_MAX_LEN, "%s", line);
+                ctx->crons_received++;
+            }
+            if (ctx->crons_received >= ctx->crons_expected || ctx->crons_received >= CLIENT_MAX_CRONS_ROWS) {
+                ctx->has_reply = true;
+                pthread_cond_signal(&ctx->reply_cond);
+            }
         } else {
             int expected_rows = 0;
             if (sscanf(line, "WORKERS %d", &expected_rows) == 1 && expected_rows >= 0) {
                 ctx->reply_is_nodes = true;
                 ctx->nodes_expected = expected_rows;
                 ctx->nodes_received = 0;
+                if (expected_rows == 0) {
+                    ctx->has_reply = true;
+                    pthread_cond_signal(&ctx->reply_cond);
+                }
+            } else if (sscanf(line, "CRONS %d", &expected_rows) == 1 && expected_rows >= 0) {
+                ctx->reply_is_crons = true;
+                ctx->crons_expected = expected_rows;
+                ctx->crons_received = 0;
                 if (expected_rows == 0) {
                     ctx->has_reply = true;
                     pthread_cond_signal(&ctx->reply_cond);
@@ -439,6 +452,8 @@ int client__discover_scheduler(const ClientContext *ctx, char *out_ip, size_t ip
 }
 
 int client__connect_and_login(ClientContext *ctx, const char *ip, int port) {
+    client__follow_end(ctx);
+
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         log_line("CLIENT", "Failed to create TCP socket: %s", strerror(errno));
@@ -531,6 +546,9 @@ void client__close_connection(ClientContext *ctx) {
 
     pthread_mutex_lock(&ctx->proto_mut);
     ctx->connected = false;
+    ctx->awaiting_reply = false;
+    ctx->has_reply = false;
+    ctx->reply_failed = false;
     free(ctx->logs_data);
     ctx->logs_data = NULL;
     ctx->logs_nbytes = 0;
