@@ -62,6 +62,30 @@ typedef struct {
     size_t log_sub_count;
 } RescuedJob;
 
+typedef struct {
+    Job job;
+    int has_depends_on;
+    char depends_on[512];
+    int has_group;
+    int group_id;
+    int preemptible;
+    int has_every;
+    int every_sec;
+} SubmitRequest;
+
+typedef struct {
+    int job_id;
+    int eff_prio;
+} SchedCandidate;
+
+typedef struct {
+    WorkerSock *ws;
+    int worker_id;
+    JobDispatch dispatch;
+    int eff_prio;
+    char reason[256];
+} PendingDispatch;
+
 void* discovery_thread(void* arg);
 void* handle_connection(void* arg);
 void* handle_worker(void* arg);
@@ -69,8 +93,7 @@ void* handle_client(void* arg);
 void* scheduler_thread(void* arg);
 void* heartbeat_thread(void* arg);
 void wakeup_scheduler(void);
-void run_fifo(void);
-void run_prio(void);
+void run_schedule_pass(void);
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
 void send_to_user(const char *user, const char *fmt, ...);
 void send_log_chunk_to_subs(ClientSock **subs, size_t count, int job_id, const char *data, size_t len);
@@ -85,6 +108,80 @@ static double monotonic_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int parse_positive_int(const char *s, int *out) {
+    if (!s || *s == '\0') return -1;
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val <= 0 || val > 2147483647L) {
+        return -1;
+    }
+    *out = (int)val;
+    return 0;
+}
+
+static int parse_submit_request(const char *buf, const char *user,
+                                SubmitRequest *req, char *err_buf, size_t err_cap) {
+    memset(req, 0, sizeof(*req));
+    int offset = 0;
+    if (sscanf(buf, "SUBMIT %1023s %d %d %d %d %d%n",
+               req->job.bin, &req->job.cores, &req->job.ram,
+               &req->job.time, &req->job.prio, &req->job.gpu, &offset) != 6) {
+        snprintf(err_buf, err_cap, "Invalid SUBMIT syntax");
+        return -1;
+    }
+    char flags_copy[MSG_MAX_LEN];
+    snprintf(flags_copy, sizeof(flags_copy), "%s", buf + offset);
+    char *sptr = NULL;
+    char *tok = strtok_r(flags_copy, " \t", &sptr);
+    while (tok != NULL) {
+        if (!strcmp(tok, "-depends-on")) {
+            char *arg = strtok_r(NULL, " \t", &sptr);
+            if (!arg) {
+                snprintf(err_buf, err_cap, "Missing value for -depends-on");
+                return -1;
+            }
+            req->has_depends_on = 1;
+            snprintf(req->depends_on, sizeof(req->depends_on), "%s", arg);
+        } else if (!strcmp(tok, "-group")) {
+            char *arg = strtok_r(NULL, " \t", &sptr);
+            int gid = 0;
+            if (!arg || parse_positive_int(arg, &gid) < 0) {
+                snprintf(err_buf, err_cap, "Invalid -group value (must be positive integer)");
+                return -1;
+            }
+            req->has_group = 1;
+            req->group_id = gid;
+        } else if (!strcmp(tok, "-preemptible")) {
+            req->preemptible = 1;
+        } else if (!strcmp(tok, "-every")) {
+            char *arg = strtok_r(NULL, " \t", &sptr);
+            int sec = 0;
+            if (!arg || parse_positive_int(arg, &sec) < 0) {
+                snprintf(err_buf, err_cap, "Invalid -every value (must be positive integer)");
+                return -1;
+            }
+            req->has_every = 1;
+            req->every_sec = sec;
+        } else {
+            snprintf(err_buf, err_cap, "Unknown submit flag: %s", tok);
+            return -1;
+        }
+        tok = strtok_r(NULL, " \t", &sptr);
+    }
+    if (req->has_every && req->has_depends_on) {
+        snprintf(err_buf, err_cap, "Cannot combine -every with -depends-on");
+        return -1;
+    }
+    req->job.state = QUEUED;
+    req->job.queued_at = time(NULL);
+    snprintf(req->job.user, sizeof(req->job.user), "%s", user);
+    req->job.group_id = req->has_group ? req->group_id : 0;
+    req->job.preemptible = req->preemptible;
+    req->job.is_path_cmd = (strchr(req->job.bin, '/') == NULL) ? 1 : 0;
+    return 0;
 }
 
 int main(int argc, char** argv) {
@@ -517,33 +614,56 @@ void* handle_client(void* arg) {
         char *sptr;
         char *tok = strtok_r(tmp, " ", &sptr);
         if (tok != NULL && !strcmp(tok, "SUBMIT")) {
-            Job job;
-            memset(&job, 0, sizeof(job));
-            if (sscanf(buf, "SUBMIT %1023s %d %d %d %d %d",
-                       job.bin, &job.cores, &job.ram, &job.time, &job.prio, &job.gpu) == 6) {
-                job.state = QUEUED;
-                job.queued_at = time(NULL);
-                strcpy(job.user, user);
-                int job_id = -1;
-                int added = submit_queued_job(&job, &job_id);
-                int err = 0;
+            SubmitRequest req;
+            char parse_err[256] = {0};
+            int err = 0;
+            if (parse_submit_request(buf, user, &req, parse_err, sizeof(parse_err)) < 0) {
                 pthread_mutex_lock(&cs->mut);
-                if (cs->closed || cs->fd < 0) {
+                if (cs->closed || cs->fd < 0 || send_msg(cs->fd, "ERROR %s", parse_err) < 0) {
                     err = 1;
-                } else if (added < 0) {
-                    if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
-                } else {
-                    if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
                 }
                 pthread_mutex_unlock(&cs->mut);
-                if (added == 0) {
-                    log_line("SCHEDULER", "Job %d SUBMITTED by %s", job_id, user);
-                    wakeup_scheduler();
-                } else {
-                    log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
-                }
                 if (err) break;
+                continue;
             }
+            if (req.has_every) {
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0 ||
+                    send_msg(cs->fd, "ERROR Cron jobs (-every) not yet implemented") < 0) {
+                    err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+                if (err) break;
+                continue;
+            }
+            if (req.has_depends_on) {
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0 ||
+                    send_msg(cs->fd, "ERROR Job dependencies (-depends-on) not yet implemented") < 0) {
+                    err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+                if (err) break;
+                continue;
+            }
+            int job_id = -1;
+            int added = submit_queued_job(&req.job, &job_id);
+            pthread_mutex_lock(&cs->mut);
+            if (cs->closed || cs->fd < 0) {
+                err = 1;
+            } else if (added < 0) {
+                if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
+            } else {
+                if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
+            }
+            pthread_mutex_unlock(&cs->mut);
+            if (added == 0) {
+                log_line("SCHEDULER", "Job %d SUBMITTED by %s", job_id, user);
+                wakeup_scheduler();
+            } else {
+                log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
+            }
+            if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
             pthread_mutex_lock(&worker_vec_mut);
             size_t total = worker_vec->size;
@@ -663,16 +783,7 @@ void* handle_client(void* arg) {
                     old_state = job->state;
                     snprintf(owner, sizeof(owner), "%s", job->user);
                     if (job->state == QUEUED) {
-                        int ind = -1;
-                        for (int j = 0; j < queue->size; j++) {
-                            if (queue->job_ids[j] == job_id) {
-                                ind = j;
-                                break;
-                            }
-                        }
-                        if (ind != -1) {
-                            remove_job_id_at(ind);
-                        }
+                        remove_job_id_locked(job_id);
                         job->state = CANCELLED;
                         job->worker_id = -1;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
@@ -854,18 +965,14 @@ void* scheduler_thread(void* arg) {
         pthread_mutex_lock(&sched_mut);
         pthread_cond_timedwait(&sched_cond, &sched_mut, &ts);
         pthread_mutex_unlock(&sched_mut);
-        if (algo == 0) {
-            run_fifo();
-        } else if (algo == 1) {
-            run_prio();
-        }
+        run_schedule_pass();
     }
     return NULL;
 }
 
 void* heartbeat_thread(void* arg) {
     (void)arg;
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L }; // check every 500ms
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L };
     while (1) {
         nanosleep(&ts, NULL);
         check_worker_heartbeats();
@@ -1042,186 +1149,179 @@ void check_worker_heartbeats(void) {
     free(dead_socks);
 }
 
-// 0 for a, 1 for b
-int choose_worker(Worker* a, Worker* b) {
+static int cmp_cand_fifo(const void *pa, const void *pb) {
+    const SchedCandidate *a = (const SchedCandidate *)pa;
+    const SchedCandidate *b = (const SchedCandidate *)pb;
+    return (a->job_id > b->job_id) - (a->job_id < b->job_id);
+}
+
+static int cmp_cand_prio(const void *pa, const void *pb) {
+    const SchedCandidate *a = (const SchedCandidate *)pa;
+    const SchedCandidate *b = (const SchedCandidate *)pb;
+    if (a->eff_prio != b->eff_prio) {
+        return (a->eff_prio > b->eff_prio) - (a->eff_prio < b->eff_prio);
+    }
+    return (a->job_id > b->job_id) - (a->job_id < b->job_id);
+}
+
+static int choose_worker(const Worker *a, const Worker *b, const Job *job) {
+    (void)job;
     if (fabs(a->cpu_load - b->cpu_load) < 1e-6) {
         return !(a->jobs < b->jobs);
     }
     return !(a->cpu_load < b->cpu_load);
 }
 
-void run_fifo(void) {
-    while (1) {
-        pthread_mutex_lock(&queue->mut);
-        if (queue->size == 0) {
-            pthread_mutex_unlock(&queue->mut);
-            break;
-        }
-        pthread_mutex_lock(&job_table->mut);
-        Job *job = job_table_get_locked(queue->job_ids[0]);
-        if (!job) {
-            remove_job_id_at(0);
-            pthread_mutex_unlock(&job_table->mut);
-            pthread_mutex_unlock(&queue->mut);
-            continue;
-        }
-        Worker *chosen = NULL;
-        Worker *second = NULL;
-        int worker_ind = -1;
-        pthread_mutex_lock(&worker_vec_mut);
-        for (size_t i = 0; i < worker_vec->size; i++) {
-            Worker *w = &worker_vec->workers[i];
-            if (w->state == ALIVE && w->sock != NULL &&
-                w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
-                if (worker_ind == -1) {
-                    worker_ind = (int)i;
-                    chosen = w;
-                } else if (choose_worker(w, chosen) == 0) {
-                    worker_ind = (int)i;
-                    second = chosen;
-                    chosen = w;
-                } else if (second == NULL || choose_worker(w, second) == 0) {
-                    second = w;
-                }
-            }
-        }
-        if (worker_ind == -1) {
-            pthread_mutex_unlock(&worker_vec_mut);
-            pthread_mutex_unlock(&job_table->mut);
-            pthread_mutex_unlock(&queue->mut);
-            break;
-        }
-        char reason[256];
-        if (second) {
-            if (fabs(chosen->cpu_load - second->cpu_load) < 1e-6) {
-                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
-                         second->id, chosen->cpu_load, second->cpu_load, chosen->jobs, second->jobs);
-            } else {
-                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%",
-                         second->id, chosen->cpu_load, second->cpu_load);
-            }
-        } else {
-            snprintf(reason, sizeof(reason), "only qualifying worker: CPU %.1f%%, jobs %d",
-                     chosen->cpu_load, chosen->jobs);
-        }
-        Worker *w = &worker_vec->workers[worker_ind];
-        w->free_cores -= job->cores;
-        w->free_ram -= job->ram;
-        w->free_gpu -= job->gpu;
-        w->jobs++;
-        WorkerSock *ws = w->sock;
-        worker_sock_retain(ws);
-        int worker_id = w->id;
-        remove_job_id_at(0);
-        job->state = RUNNING;
-        job->worker_id = worker_id;
-        job->attempts++;
-        job->running_notified = 0;
-        job->pending_finish = 0;
-        JobDispatch dispatch = job_make_dispatch(job);
-        pthread_mutex_unlock(&worker_vec_mut);
-        pthread_mutex_unlock(&job_table->mut);
-        pthread_mutex_unlock(&queue->mut);
-        log_line("SCHEDULER", "Job %d -> Worker %d (FIFO, %s)", dispatch.job_id, worker_id, reason);
-        log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
-        send_job_to_worker(ws, worker_id, dispatch);
+static void format_worker_choice_reason(const Worker *chosen, const Worker *second,
+                                        const Job *job, char *buf, size_t cap) {
+    (void)job;
+    if (!second) {
+        snprintf(buf, cap, "only qualifying worker: CPU %.1f%%, jobs %d",
+                 chosen->cpu_load, chosen->jobs);
+    } else if (fabs(chosen->cpu_load - second->cpu_load) < 1e-6) {
+        snprintf(buf, cap, "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
+                 second->id, chosen->cpu_load, second->cpu_load, chosen->jobs, second->jobs);
+    } else {
+        snprintf(buf, cap, "chosen over %d: CPU %.1f%% vs %.1f%%",
+                 second->id, chosen->cpu_load, second->cpu_load);
     }
 }
 
-void run_prio(void) {
-    while (1) {
-        pthread_mutex_lock(&queue->mut);
-        if (queue->size == 0) {
-            pthread_mutex_unlock(&queue->mut);
-            break;
-        }
-        pthread_mutex_lock(&job_table->mut);
-        pthread_mutex_lock(&worker_vec_mut);
-        time_t now = time(NULL);
-        int best_prio = 4;
-        int best_job_id = 0;
-        int best_job_ind = -1, best_worker_ind = -1;
-        Worker *best_second = NULL;
-        for (int i = 0; i < queue->size; i++) {
-            Job *job = job_table_get_locked(queue->job_ids[i]);
-            if (!job) continue;
-            int prio = get_priority(job, now);
-            if (best_job_ind != -1) {
-                if (prio > best_prio) continue;
-                if (prio == best_prio && job->job_id >= best_job_id) {
-                    continue;
-                }
-            }
-            Worker *chosen = NULL;
-            Worker *second = NULL;
-            int worker_ind = -1;
-            for (size_t j = 0; j < worker_vec->size; j++) {
-                Worker *w = &worker_vec->workers[j];
-                if (w->state == ALIVE && w->sock != NULL &&
-                    w->free_cores >= job->cores && w->free_ram >= job->ram && w->free_gpu >= job->gpu) {
-                    if (worker_ind == -1) {
-                        worker_ind = (int)j;
-                        chosen = w;
-                    } else if (choose_worker(w, chosen) == 0) {
-                        worker_ind = (int)j;
-                        second = chosen;
-                        chosen = w;
-                    } else if (second == NULL || choose_worker(w, second) == 0) {
-                        second = w;
-                    }
-                }
-            }
-            if (worker_ind != -1) {
-                best_job_ind = i;
-                best_worker_ind = worker_ind;
-                best_second = second;
-                best_prio = prio;
-                best_job_id = job->job_id;
+static int should_skip_for_quota_locked(const Job *job,
+                                        const SchedCandidate *cands,
+                                        size_t cand_count) {
+    (void)job;
+    (void)cands;
+    (void)cand_count;
+    return 0;
+}
+
+static int find_best_worker_locked(const Job *job, const Worker **out_second) {
+    if (out_second) *out_second = NULL;
+    int exclude_id = job->migrate_exclude_worker;
+    int has_non_excluded = 0;
+    if (exclude_id != -1) {
+        for (size_t i = 0; i < worker_vec->size; i++) {
+            const Worker *w = &worker_vec->workers[i];
+            if (w->id == exclude_id) continue;
+            if (w->state == ALIVE && w->sock != NULL &&
+                w->free_cores >= job->cores &&
+                w->free_ram >= job->ram &&
+                w->free_gpu >= job->gpu) {
+                has_non_excluded = 1;
+                break;
             }
         }
-        if (best_job_ind == -1) {
-            pthread_mutex_unlock(&worker_vec_mut);
-            pthread_mutex_unlock(&job_table->mut);
-            pthread_mutex_unlock(&queue->mut);
-            break;
+    }
+    int chosen_ind = -1;
+    const Worker *chosen = NULL;
+    const Worker *second = NULL;
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        const Worker *w = &worker_vec->workers[i];
+        if (w->state != ALIVE || w->sock == NULL) continue;
+        if (w->free_cores < job->cores || w->free_ram < job->ram || w->free_gpu < job->gpu) continue;
+        if (has_non_excluded && w->id == exclude_id) continue;
+
+        if (chosen_ind == -1) {
+            chosen_ind = (int)i;
+            chosen = w;
+        } else if (choose_worker(w, chosen, job) == 0) {
+            chosen_ind = (int)i;
+            second = chosen;
+            chosen = w;
+        } else if (second == NULL || choose_worker(w, second, job) == 0) {
+            second = w;
         }
-        Worker *w = &worker_vec->workers[best_worker_ind];
-        char reason[256];
-        if (best_second) {
-            if (fabs(w->cpu_load - best_second->cpu_load) < 1e-6) {
-                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
-                         best_second->id, w->cpu_load, best_second->cpu_load, w->jobs, best_second->jobs);
-            } else {
-                snprintf(reason, sizeof(reason), "chosen over %d: CPU %.1f%% vs %.1f%%",
-                         best_second->id, w->cpu_load, best_second->cpu_load);
+    }
+    if (out_second) *out_second = second;
+    return chosen_ind;
+}
+
+void run_schedule_pass(void) {
+    pthread_mutex_lock(&queue->mut);
+    if (queue->size == 0) {
+        pthread_mutex_unlock(&queue->mut);
+        return;
+    }
+    pthread_mutex_lock(&job_table->mut);
+    pthread_mutex_lock(&worker_vec_mut);
+    time_t now = time(NULL);
+    size_t max_cands = (size_t)queue->size;
+    SchedCandidate *cands = (SchedCandidate *)malloc(max_cands * sizeof(SchedCandidate));
+    PendingDispatch *dispatches = (PendingDispatch *)malloc(max_cands * sizeof(PendingDispatch));
+    if (!cands || !dispatches) {
+        free(cands);
+        free(dispatches);
+        pthread_mutex_unlock(&worker_vec_mut);
+        pthread_mutex_unlock(&job_table->mut);
+        pthread_mutex_unlock(&queue->mut);
+        error("scheduler: malloc error");
+    }
+    size_t cand_count = 0;
+    for (int i = 0; i < queue->size; i++) {
+        Job *j = job_table_get_locked(queue->job_ids[i]);
+        if (!j || j->state != QUEUED) continue;
+        cands[cand_count].job_id = j->job_id;
+        cands[cand_count].eff_prio = (algo == 1) ? get_priority(j, now) : j->prio;
+        cand_count++;
+    }
+    if (cand_count > 1) {
+        qsort(cands, cand_count, sizeof(SchedCandidate),
+              algo == 0 ? cmp_cand_fifo : cmp_cand_prio);
+    }
+    size_t dispatch_count = 0;
+    for (size_t i = 0; i < cand_count; i++) {
+        Job *job = job_table_get_locked(cands[i].job_id);
+        if (!job || job->state != QUEUED) continue;
+        if (job->held_by_job_id != 0) continue;
+        if (should_skip_for_quota_locked(job, cands, cand_count)) continue;
+
+        const Worker *second = NULL;
+        int worker_ind = find_best_worker_locked(job, &second);
+        if (worker_ind == -1) {
+            if (algo == 0) {
+                break;
             }
-        } else {
-            snprintf(reason, sizeof(reason), "only qualifying worker: CPU %.1f%%, jobs %d",
-                     w->cpu_load, w->jobs);
+            continue;
         }
-        int job_id = remove_job_id_at(best_job_ind);
-        Job *job = job_table_get_locked(job_id);
+        Worker *w = &worker_vec->workers[worker_ind];
+        PendingDispatch *pd = &dispatches[dispatch_count++];
+        format_worker_choice_reason(w, second, job, pd->reason, sizeof(pd->reason));
         w->free_cores -= job->cores;
         w->free_ram -= job->ram;
         w->free_gpu -= job->gpu;
         w->jobs++;
-        WorkerSock *ws = w->sock;
-        worker_sock_retain(ws);
-        int worker_id = w->id;
+        pd->ws = w->sock;
+        worker_sock_retain(pd->ws);
+        pd->worker_id = w->id;
+        pd->eff_prio = cands[i].eff_prio;
+        remove_job_id_locked(job->job_id);
         job->state = RUNNING;
-        job->worker_id = worker_id;
+        job->worker_id = w->id;
         job->attempts++;
         job->running_notified = 0;
         job->pending_finish = 0;
-        JobDispatch dispatch = job_make_dispatch(job);
-        pthread_mutex_unlock(&worker_vec_mut);
-        pthread_mutex_unlock(&job_table->mut);
-        pthread_mutex_unlock(&queue->mut);
-        log_line("SCHEDULER", "Job %d -> Worker %d (PRIORITY, effective prio %d, %s)",
-                 dispatch.job_id, worker_id, best_prio, reason);
-        log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)", dispatch.job_id, worker_id);
-        send_job_to_worker(ws, worker_id, dispatch);
+        job->migrate_exclude_worker = -1;
+        pd->dispatch = job_make_dispatch(job);
     }
+    pthread_mutex_unlock(&worker_vec_mut);
+    pthread_mutex_unlock(&job_table->mut);
+    pthread_mutex_unlock(&queue->mut);
+    free(cands);
+    for (size_t k = 0; k < dispatch_count; k++) {
+        PendingDispatch *pd = &dispatches[k];
+        if (algo == 0) {
+            log_line("SCHEDULER", "Job %d -> Worker %d (FIFO, %s)",
+                     pd->dispatch.job_id, pd->worker_id, pd->reason);
+        } else {
+            log_line("SCHEDULER", "Job %d -> Worker %d (PRIORITY, effective prio %d, %s)",
+                     pd->dispatch.job_id, pd->worker_id, pd->eff_prio, pd->reason);
+        }
+        log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)",
+                 pd->dispatch.job_id, pd->worker_id);
+        send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch);
+    }
+    free(dispatches);
 }
 
 void worker_send_failure(int worker_id, JobDispatch job) {
@@ -1293,7 +1393,10 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
     pthread_mutex_unlock(&ws->mut);
     if (fp) fclose(fp);
     worker_sock_release(ws);
-    if (aborted) return;
+    if (aborted) {
+        job_dispatch_free(&job);
+        return;
+    }
     if (failed) {
         worker_send_failure(worker_id, job);
     } else if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
@@ -1315,6 +1418,7 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
             }
         }
     }
+    job_dispatch_free(&job);
 }
 
 void release_worker_resources(int worker_id, JobDispatch job) {

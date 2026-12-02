@@ -27,7 +27,6 @@ static inline void init_queue(void) {
     pthread_mutex_init(&queue->mut, NULL);
 }
 
-// Returns 0 on success (writing assigned id to *out_job_id), -1 if queue is full.
 static inline int submit_queued_job(const Job *tmpl, int *out_job_id) {
     pthread_mutex_lock(&queue->mut);
     if (queue->size >= JOB_QUEUE_LIMIT) {
@@ -54,8 +53,6 @@ static inline int submit_queued_job(const Job *tmpl, int *out_job_id) {
     return 0;
 }
 
-// Must hold queue->mut while calling.
-// Intentionally bypasses JOB_QUEUE_LIMIT so rescued jobs are never dropped.
 static inline void requeue_job_id_locked(int job_id) {
     if (queue->size == queue->capacity) {
         int new_cap = queue->capacity * 2;
@@ -96,7 +93,6 @@ static inline void requeue_job_id(int job_id) {
     pthread_mutex_unlock(&queue->mut);
 }
 
-// Must hold queue->mut while calling.
 static inline int remove_job_id_at(int ind) {
     int id = queue->job_ids[ind];
     if (ind < queue->size - 1) {
@@ -105,4 +101,14 @@ static inline int remove_job_id_at(int ind) {
     }
     queue->size--;
     return id;
+}
+
+static inline int remove_job_id_locked(int job_id) {
+    for (int i = 0; i < queue->size; i++) {
+        if (queue->job_ids[i] == job_id) {
+            remove_job_id_at(i);
+            return 1;
+        }
+    }
+    return 0;
 }
