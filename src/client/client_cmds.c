@@ -217,6 +217,13 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     fflush(stdout);
 }
 
+static bool _looks_like_telemetry(const char *s) {
+    return strstr(s, "RAM:") != NULL ||
+           strstr(s, "Page Faults:") != NULL ||
+           strstr(s, "CPU Time:") != NULL ||
+           strstr(s, "Peak RAM:") != NULL;
+}
+
 static void _print_status_reply(const char *reply) {
     if (strncmp(reply, "ERROR ", 6) == 0) {
         printf("[Client] %s\n", reply + 6);
@@ -248,7 +255,9 @@ static void _print_status_reply(const char *reply) {
         printf("[Job %d] Assigned to: Worker %d\n", job_id, worker_id);
     }
     printf("[Job %d] User: %s\n", job_id, user);
-    if (*rest != '\0') {
+
+    bool is_failed_state = (strcmp(state, "FAILED") == 0 || strcmp(state, "FAILED_PERMANENT") == 0);
+    if (*rest != '\0' && (is_failed_state || !_looks_like_telemetry(rest))) {
         printf("[Job %d] Reason: %s\n", job_id, rest);
     }
     fflush(stdout);
@@ -347,6 +356,45 @@ static bool _job_is_terminal(ClientContext *ctx, int job_id, char *out_state, si
     return true;
 }
 
+static void _emit_new_sliding_logs(const char *chunk, size_t chunk_len,
+                                   char **prev_buf, size_t *prev_len) {
+    if (!chunk || chunk_len == 0) {
+        return;
+    }
+
+    size_t start = 0;
+    if (*prev_buf && *prev_len > 0) {
+        if (chunk_len < *prev_len) {
+            start = 0;
+        } else if (*prev_len == chunk_len && memcmp(*prev_buf, chunk, chunk_len) == 0) {
+            start = chunk_len;
+        } else {
+            size_t max_overlap = (*prev_len < chunk_len) ? *prev_len : chunk_len;
+            size_t overlap = 0;
+            for (size_t k = max_overlap; k > 0; k--) {
+                if (memcmp(*prev_buf + (*prev_len - k), chunk, k) == 0) {
+                    overlap = k;
+                    break;
+                }
+            }
+            start = overlap;
+        }
+    }
+
+    if (chunk_len > start) {
+        fwrite(chunk + start, 1, chunk_len - start, stdout);
+        fflush(stdout);
+    }
+
+    char *next = (char *)malloc(chunk_len);
+    if (next) {
+        memcpy(next, chunk, chunk_len);
+        free(*prev_buf);
+        *prev_buf = next;
+        *prev_len = chunk_len;
+    }
+}
+
 static void _handle_logs(ClientContext *ctx, int argc, char **argv) {
     int job_id = 0;
     bool follow = false;
@@ -394,7 +442,8 @@ static void _handle_logs(ClientContext *ctx, int argc, char **argv) {
         return;
     }
 
-    size_t printed_bytes = 0;
+    char *prev_buf = NULL;
+    size_t prev_len = 0;
     g_follow_interrupted = 0;
     g_follow_active = 1;
 
@@ -410,29 +459,29 @@ static void _handle_logs(ClientContext *ctx, int argc, char **argv) {
             break;
         }
 
-        if (chunk_len < printed_bytes) {
-            printed_bytes = 0;
-        }
-        if (chunk && chunk_len > printed_bytes) {
-            fwrite(chunk + printed_bytes, 1, chunk_len - printed_bytes, stdout);
-            fflush(stdout);
-            printed_bytes = chunk_len;
-        }
+        _emit_new_sliding_logs(chunk, chunk_len, &prev_buf, &prev_len);
         free(chunk);
         chunk = NULL;
 
         char final_state[64] = {0};
         if (_job_is_terminal(ctx, job_id, final_state, sizeof(final_state))) {
+            /* One final fetch after terminal state in case output flushed at exit */
+            if (_fetch_logs_once(ctx, job_id, &is_err, err_msg, sizeof(err_msg), &chunk, &chunk_len) == 0 && !is_err) {
+                _emit_new_sliding_logs(chunk, chunk_len, &prev_buf, &prev_len);
+                free(chunk);
+                chunk = NULL;
+            }
             printf("\nJob %d finished (%s).\n", job_id, final_state);
             fflush(stdout);
             break;
         }
 
-        struct timespec req = {0, 500000000L};
+        struct timespec req = {0, 250000000L};
         while (g_running && !g_follow_interrupted && nanosleep(&req, &req) != 0 && errno == EINTR) {
         }
     }
 
+    free(prev_buf);
     g_follow_active = 0;
     if (g_follow_interrupted && g_running) {
         printf("\n[Client] Stopped following logs for Job %d.\n", job_id);
