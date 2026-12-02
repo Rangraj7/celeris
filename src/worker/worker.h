@@ -91,4 +91,8 @@ double job_now(void);
 int begin_worker_drain(WorkerContext *ctx);
 bool worker_jobs_pending(WorkerContext *ctx);
 
+//monitor.c
+void release_job_slot(WorkerContext *ctx, ActiveJob *job);
+int remove_job_directory(const char *path);
+int send_job_message(WorkerContext *ctx, const char *header, const void *data, size_t size);
 #endif
