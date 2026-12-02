@@ -108,6 +108,8 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
     pthread_mutex_init(&ctx->send_mut, NULL);
     pthread_mutex_init(&ctx->proto_mut, NULL);
     pthread_cond_init(&ctx->reply_cond, NULL);
+    pthread_mutex_init(&ctx->follow_mut, NULL);
+    pthread_cond_init(&ctx->follow_cond, NULL);
 
     int idx = 1;
     if (idx < argc && argv[idx][0] != '-') {
@@ -138,7 +140,7 @@ int client__parse_client_args(int argc, char **argv, ClientContext *ctx) {
         if (strcmp(flag, "-user") == 0) {
             size_t user_len = strlen(val);
             if (!client__is_valid_username(val) || user_len >= sizeof(ctx->username)) {
-                fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_' or '.'.\n", val);
+                fprintf(stderr, "Invalid username '%s'. Use 1-31 ASCII letters, digits, '_', '.' or '-'.\n", val);
                 return -1;
             }
             memcpy(ctx->username, val, user_len + 1);
@@ -275,6 +277,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    pthread_cond_destroy(&ctx.follow_cond);
+    pthread_mutex_destroy(&ctx.follow_mut);
     pthread_cond_destroy(&ctx.reply_cond);
     pthread_mutex_destroy(&ctx.proto_mut);
     pthread_mutex_destroy(&ctx.send_mut);

@@ -89,6 +89,22 @@ int client__parse_submit_args(int argc, char **argv, ClientSubmitReq *out_req) {
     return 0;
 }
 
+static int _send_wire_line(ClientContext *ctx, const char *wire_cmd) {
+    pthread_mutex_lock(&ctx->send_mut);
+    int fd = ctx->sock_fd;
+    int rc = (fd >= 0) ? send_msg(fd, "%s", wire_cmd) : -1;
+    pthread_mutex_unlock(&ctx->send_mut);
+
+    if (rc < 0) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        ctx->connected = false;
+        pthread_cond_broadcast(&ctx->reply_cond);
+        pthread_mutex_unlock(&ctx->proto_mut);
+        return -1;
+    }
+    return 0;
+}
+
 static int _send_and_wait_reply(ClientContext *ctx, const char *wire_cmd) {
     pthread_mutex_lock(&ctx->proto_mut);
     if (!ctx->connected) {
@@ -109,15 +125,9 @@ static int _send_and_wait_reply(ClientContext *ctx, const char *wire_cmd) {
     ctx->reply_line[0] = '\0';
     pthread_mutex_unlock(&ctx->proto_mut);
 
-    pthread_mutex_lock(&ctx->send_mut);
-    int fd = ctx->sock_fd;
-    int rc = (fd >= 0) ? send_msg(fd, "%s", wire_cmd) : -1;
-    pthread_mutex_unlock(&ctx->send_mut);
-
-    if (rc < 0) {
+    if (_send_wire_line(ctx, wire_cmd) != 0) {
         pthread_mutex_lock(&ctx->proto_mut);
         ctx->awaiting_reply = false;
-        ctx->connected = false;
         pthread_mutex_unlock(&ctx->proto_mut);
         return -1;
     }
@@ -217,13 +227,6 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     fflush(stdout);
 }
 
-static bool _looks_like_telemetry(const char *s) {
-    return strstr(s, "RAM:") != NULL ||
-           strstr(s, "Page Faults:") != NULL ||
-           strstr(s, "CPU Time:") != NULL ||
-           strstr(s, "Peak RAM:") != NULL;
-}
-
 static void _print_status_reply(const char *reply) {
     if (strncmp(reply, "ERROR ", 6) == 0) {
         printf("[Client] %s\n", reply + 6);
@@ -235,15 +238,24 @@ static void _print_status_reply(const char *reply) {
     int worker_id = -1;
     char state[64] = {0};
     char user[256] = {0};
+    long cur_ram = 0;
+    long peak_ram = 0;
+    long ram_limit = 0;
+    long page_faults = 0;
+    double cpu_time = 0.0;
     int consumed = 0;
 
-    if (sscanf(reply, "STATUS %d %63s %d %255s%n", &job_id, state, &worker_id, user, &consumed) < 4) {
+    int fields = sscanf(reply, "STATUS %d %63s %d %255s %ld %ld %ld %ld %lf%n",
+                        &job_id, state, &worker_id, user,
+                        &cur_ram, &peak_ram, &ram_limit, &page_faults, &cpu_time,
+                        &consumed);
+    if (fields < 4) {
         printf("[Client] Unexpected status reply: %s\n", reply);
         fflush(stdout);
         return;
     }
 
-    const char *rest = reply + consumed;
+    const char *rest = (consumed > 0) ? (reply + consumed) : "";
     while (*rest == ' ') {
         rest++;
     }
@@ -256,8 +268,14 @@ static void _print_status_reply(const char *reply) {
     }
     printf("[Job %d] User: %s\n", job_id, user);
 
-    bool is_failed_state = (strcmp(state, "FAILED") == 0 || strcmp(state, "FAILED_PERMANENT") == 0);
-    if (*rest != '\0' && (is_failed_state || !_looks_like_telemetry(rest))) {
+    if (fields >= 9) {
+        printf("[Job %d] RAM: %ld / %ld MB (Peak: %ld MB)\n",
+               job_id, cur_ram, ram_limit, peak_ram);
+        printf("[Job %d] Page Faults: %ld | CPU Time: %.2fs\n",
+               job_id, page_faults, cpu_time);
+    }
+
+    if (*rest != '\0') {
         printf("[Job %d] Reason: %s\n", job_id, rest);
     }
     fflush(stdout);
@@ -328,70 +346,113 @@ static int _fetch_logs_once(ClientContext *ctx, int job_id, bool *out_is_error,
     return 0;
 }
 
-static bool _job_is_terminal(ClientContext *ctx, int job_id, char *out_state, size_t state_cap) {
+static void _follow_logs_stream(ClientContext *ctx, int job_id) {
     char wire[64];
-    snprintf(wire, sizeof(wire), "STATUS %d", job_id);
-    if (_send_and_wait_reply(ctx, wire) != 0) {
-        return true;
-    }
+    snprintf(wire, sizeof(wire), "FOLLOW %d", job_id);
+
+    g_follow_interrupted = 0;
+    g_follow_active = 1;
+    client__follow_begin(ctx, job_id);
 
     pthread_mutex_lock(&ctx->proto_mut);
-    char reply[sizeof(ctx->reply_line)];
-    snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
+    if (!ctx->connected) {
+        pthread_mutex_unlock(&ctx->proto_mut);
+        client__follow_end(ctx);
+        g_follow_active = 0;
+        printf("[Client] Connection lost while following logs.\n");
+        fflush(stdout);
+        return;
+    }
+    ctx->awaiting_reply = true;
+    ctx->has_reply = false;
+    ctx->reply_failed = false;
+    ctx->reply_line[0] = '\0';
     pthread_mutex_unlock(&ctx->proto_mut);
 
-    int parsed_id = 0;
-    int worker_id = -1;
-    char state[64] = {0};
-    char user[256] = {0};
-    if (sscanf(reply, "STATUS %d %63s %d %255s", &parsed_id, state, &worker_id, user) >= 2) {
-        if (out_state && state_cap > 0) {
-            snprintf(out_state, state_cap, "%s", state);
-        }
-        return strcmp(state, "COMPLETED") == 0 ||
-               strcmp(state, "FAILED") == 0 ||
-               strcmp(state, "CANCELLED") == 0 ||
-               strcmp(state, "FAILED_PERMANENT") == 0;
-    }
-    return true;
-}
-
-static void _emit_new_sliding_logs(const char *chunk, size_t chunk_len,
-                                   char **prev_buf, size_t *prev_len) {
-    if (!chunk || chunk_len == 0) {
+    if (_send_wire_line(ctx, wire) != 0) {
+        pthread_mutex_lock(&ctx->proto_mut);
+        ctx->awaiting_reply = false;
+        pthread_mutex_unlock(&ctx->proto_mut);
+        client__follow_end(ctx);
+        g_follow_active = 0;
+        printf("[Client] Connection lost while following logs.\n");
+        fflush(stdout);
         return;
     }
 
-    size_t start = 0;
-    if (*prev_buf && *prev_len > 0) {
-        if (chunk_len < *prev_len) {
-            start = 0;
-        } else if (*prev_len == chunk_len && memcmp(*prev_buf, chunk, chunk_len) == 0) {
-            start = chunk_len;
-        } else {
-            size_t max_overlap = (*prev_len < chunk_len) ? *prev_len : chunk_len;
-            size_t overlap = 0;
-            for (size_t k = max_overlap; k > 0; k--) {
-                if (memcmp(*prev_buf + (*prev_len - k), chunk, k) == 0) {
-                    overlap = k;
-                    break;
-                }
+    pthread_mutex_lock(&ctx->proto_mut);
+    while (!ctx->has_reply && ctx->connected && !ctx->reply_failed && !g_follow_interrupted) {
+        pthread_cond_wait(&ctx->reply_cond, &ctx->proto_mut);
+    }
+    bool lost = !ctx->connected || ctx->reply_failed;
+    char initial_reply[sizeof(ctx->reply_line)];
+    snprintf(initial_reply, sizeof(initial_reply), "%s", ctx->reply_line);
+    ctx->awaiting_reply = false;
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    if (lost) {
+        client__follow_end(ctx);
+        g_follow_active = 0;
+        printf("\n[Client] Connection lost while following logs.\n");
+        fflush(stdout);
+        return;
+    }
+
+    if (strncmp(initial_reply, "ERROR ", 6) == 0) {
+        client__follow_end(ctx);
+        g_follow_active = 0;
+        printf("[Client] %s\n", initial_reply + 6);
+        fflush(stdout);
+        return;
+    }
+
+    while (g_running && !g_follow_interrupted) {
+        bool interrupted = false;
+        ClientStreamItem *item = client__follow_pop(ctx, &interrupted);
+        if (interrupted || !g_running) {
+            break;
+        }
+        if (!item) {
+            break;
+        }
+
+        if (item->kind == CLIENT_STREAM_CHUNK) {
+            if (item->data && item->len > 0) {
+                fwrite(item->data, 1, item->len, stdout);
+                fflush(stdout);
             }
-            start = overlap;
+            client__stream_item_free(item);
+        } else if (item->kind == CLIENT_STREAM_END) {
+            printf("\nJob %d finished (%s).\n", job_id, item->text);
+            fflush(stdout);
+            client__stream_item_free(item);
+            break;
+        } else if (item->kind == CLIENT_STREAM_ERROR) {
+            printf("\n[Client] %s\n", item->text);
+            fflush(stdout);
+            client__stream_item_free(item);
+            break;
+        } else if (item->kind == CLIENT_STREAM_DISCONNECT) {
+            printf("\n[Client] Connection lost while following logs.\n");
+            fflush(stdout);
+            client__stream_item_free(item);
+            break;
+        } else {
+            client__stream_item_free(item);
         }
     }
 
-    if (chunk_len > start) {
-        fwrite(chunk + start, 1, chunk_len - start, stdout);
-        fflush(stdout);
-    }
+    bool was_interrupted = (g_follow_interrupted != 0);
+    client__follow_end(ctx);
+    g_follow_active = 0;
 
-    char *next = (char *)malloc(chunk_len);
-    if (next) {
-        memcpy(next, chunk, chunk_len);
-        free(*prev_buf);
-        *prev_buf = next;
-        *prev_len = chunk_len;
+    if (was_interrupted && g_running) {
+        char unfollow_wire[64];
+        snprintf(unfollow_wire, sizeof(unfollow_wire), "UNFOLLOW %d", job_id);
+        _send_wire_line(ctx, unfollow_wire);
+        printf("\n[Client] Stopped following logs for Job %d.\n", job_id);
+        fflush(stdout);
+        g_follow_interrupted = 0;
     }
 }
 
@@ -418,76 +479,31 @@ static void _handle_logs(ClientContext *ctx, int argc, char **argv) {
         return;
     }
 
+    if (follow) {
+        _follow_logs_stream(ctx, job_id);
+        return;
+    }
+
     bool is_err = false;
     char err_msg[sizeof(ctx->reply_line) + 64];
     char *chunk = NULL;
     size_t chunk_len = 0;
 
-    if (!follow) {
-        if (_fetch_logs_once(ctx, job_id, &is_err, err_msg, sizeof(err_msg), &chunk, &chunk_len) != 0) {
-            printf("[Client] Connection lost while fetching logs.\n");
-            fflush(stdout);
-            return;
-        }
-        if (is_err) {
-            printf("[Client] %s\n", err_msg);
-            fflush(stdout);
-            return;
-        }
-        if (chunk && chunk_len > 0) {
-            fwrite(chunk, 1, chunk_len, stdout);
-            fflush(stdout);
-        }
-        free(chunk);
+    if (_fetch_logs_once(ctx, job_id, &is_err, err_msg, sizeof(err_msg), &chunk, &chunk_len) != 0) {
+        printf("[Client] Connection lost while fetching logs.\n");
+        fflush(stdout);
         return;
     }
-
-    char *prev_buf = NULL;
-    size_t prev_len = 0;
-    g_follow_interrupted = 0;
-    g_follow_active = 1;
-
-    while (g_running && !g_follow_interrupted) {
-        if (_fetch_logs_once(ctx, job_id, &is_err, err_msg, sizeof(err_msg), &chunk, &chunk_len) != 0) {
-            printf("\n[Client] Connection lost while following logs.\n");
-            fflush(stdout);
-            break;
-        }
-        if (is_err) {
-            printf("\n[Client] %s\n", err_msg);
-            fflush(stdout);
-            break;
-        }
-
-        _emit_new_sliding_logs(chunk, chunk_len, &prev_buf, &prev_len);
-        free(chunk);
-        chunk = NULL;
-
-        char final_state[64] = {0};
-        if (_job_is_terminal(ctx, job_id, final_state, sizeof(final_state))) {
-            /* One final fetch after terminal state in case output flushed at exit */
-            if (_fetch_logs_once(ctx, job_id, &is_err, err_msg, sizeof(err_msg), &chunk, &chunk_len) == 0 && !is_err) {
-                _emit_new_sliding_logs(chunk, chunk_len, &prev_buf, &prev_len);
-                free(chunk);
-                chunk = NULL;
-            }
-            printf("\nJob %d finished (%s).\n", job_id, final_state);
-            fflush(stdout);
-            break;
-        }
-
-        struct timespec req = {0, 250000000L};
-        while (g_running && !g_follow_interrupted && nanosleep(&req, &req) != 0 && errno == EINTR) {
-        }
-    }
-
-    free(prev_buf);
-    g_follow_active = 0;
-    if (g_follow_interrupted && g_running) {
-        printf("\n[Client] Stopped following logs for Job %d.\n", job_id);
+    if (is_err) {
+        printf("[Client] %s\n", err_msg);
         fflush(stdout);
-        g_follow_interrupted = 0;
+        return;
     }
+    if (chunk && chunk_len > 0) {
+        fwrite(chunk, 1, chunk_len, stdout);
+        fflush(stdout);
+    }
+    free(chunk);
 }
 
 static void _handle_cancel(ClientContext *ctx, int argc, char **argv) {

@@ -9,11 +9,118 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+extern volatile sig_atomic_t g_running;
+extern volatile sig_atomic_t g_follow_interrupted;
+
+void client__stream_item_free(ClientStreamItem *item) {
+    if (!item) {
+        return;
+    }
+    free(item->data);
+    free(item);
+}
+
+static void _clear_follow_queue_locked(ClientContext *ctx) {
+    ClientStreamItem *cur = ctx->follow_head;
+    while (cur) {
+        ClientStreamItem *nxt = cur->next;
+        client__stream_item_free(cur);
+        cur = nxt;
+    }
+    ctx->follow_head = NULL;
+    ctx->follow_tail = NULL;
+}
+
+static void _push_follow_item_locked(ClientContext *ctx, ClientStreamItemKind kind,
+                                    char *data, size_t len, const char *text) {
+    if (!ctx->follow_active) {
+        free(data);
+        return;
+    }
+
+    ClientStreamItem *item = (ClientStreamItem *)calloc(1, sizeof(*item));
+    if (!item) {
+        free(data);
+        return;
+    }
+
+    item->kind = kind;
+    item->data = data;
+    item->len = len;
+    if (text) {
+        snprintf(item->text, sizeof(item->text), "%s", text);
+    }
+
+    if (!ctx->follow_tail) {
+        ctx->follow_head = item;
+        ctx->follow_tail = item;
+    } else {
+        ctx->follow_tail->next = item;
+        ctx->follow_tail = item;
+    }
+    pthread_cond_signal(&ctx->follow_cond);
+}
+
+void client__follow_begin(ClientContext *ctx, int job_id) {
+    pthread_mutex_lock(&ctx->follow_mut);
+    _clear_follow_queue_locked(ctx);
+    ctx->follow_active = true;
+    ctx->follow_job_id = job_id;
+    pthread_mutex_unlock(&ctx->follow_mut);
+}
+
+void client__follow_end(ClientContext *ctx) {
+    pthread_mutex_lock(&ctx->follow_mut);
+    ctx->follow_active = false;
+    ctx->follow_job_id = 0;
+    _clear_follow_queue_locked(ctx);
+    pthread_cond_broadcast(&ctx->follow_cond);
+    pthread_mutex_unlock(&ctx->follow_mut);
+}
+
+ClientStreamItem *client__follow_pop(ClientContext *ctx, bool *out_interrupted) {
+    if (out_interrupted) {
+        *out_interrupted = false;
+    }
+
+    pthread_mutex_lock(&ctx->follow_mut);
+    while (!ctx->follow_head && ctx->follow_active && g_running && !g_follow_interrupted) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&ctx->follow_cond, &ctx->follow_mut, &ts);
+    }
+
+    if (g_follow_interrupted || !g_running) {
+        if (out_interrupted) {
+            *out_interrupted = true;
+        }
+        pthread_mutex_unlock(&ctx->follow_mut);
+        return NULL;
+    }
+
+    ClientStreamItem *item = ctx->follow_head;
+    if (item) {
+        ctx->follow_head = item->next;
+        if (!ctx->follow_head) {
+            ctx->follow_tail = NULL;
+        }
+        item->next = NULL;
+    }
+    pthread_mutex_unlock(&ctx->follow_mut);
+    return item;
+}
 
 static int _parse_ipv4_and_port(const char *reply, char *out_ip, size_t ip_cap, int *out_port) {
     char ip_buf[INET_ADDRSTRLEN];
@@ -59,6 +166,30 @@ static void _mark_disconnect_locked(ClientContext *ctx) {
     ctx->reply_failed = true;
     ctx->has_reply = true;
     pthread_cond_broadcast(&ctx->reply_cond);
+
+    pthread_mutex_lock(&ctx->follow_mut);
+    if (ctx->follow_active) {
+        _push_follow_item_locked(ctx, CLIENT_STREAM_DISCONNECT, NULL, 0, "Connection lost");
+    }
+    pthread_mutex_unlock(&ctx->follow_mut);
+}
+
+static int _read_raw_payload(ClientContext *ctx, size_t nbytes, char **out_payload) {
+    *out_payload = NULL;
+    if (nbytes == 0) {
+        return 0;
+    }
+    char *payload = (char *)malloc(nbytes + 1);
+    if (!payload) {
+        return -1;
+    }
+    if (recv_bytes(&ctx->reader, payload, nbytes) != 1) {
+        free(payload);
+        return -1;
+    }
+    payload[nbytes] = '\0';
+    *out_payload = payload;
+    return 0;
 }
 
 static void _route_incoming_line(ClientContext *ctx, const char *line) {
@@ -70,28 +201,17 @@ static void _route_incoming_line(ClientContext *ctx, const char *line) {
         return;
     }
 
-    int logs_jid = 0;
-    unsigned long long logs_len_ull = 0;
-    if (sscanf(line, "LOGS %d %llu", &logs_jid, &logs_len_ull) == 2) {
-        size_t nbytes = (size_t)logs_len_ull;
-        char *payload = NULL;
+    int jid = 0;
+    unsigned long long nbytes_ull = 0;
 
-        if (nbytes > 0) {
-            payload = (char *)malloc(nbytes + 1);
-            if (!payload) {
-                pthread_mutex_lock(&ctx->proto_mut);
-                _mark_disconnect_locked(ctx);
-                pthread_mutex_unlock(&ctx->proto_mut);
-                return;
-            }
-            if (recv_bytes(&ctx->reader, payload, nbytes) != 1) {
-                free(payload);
-                pthread_mutex_lock(&ctx->proto_mut);
-                _mark_disconnect_locked(ctx);
-                pthread_mutex_unlock(&ctx->proto_mut);
-                return;
-            }
-            payload[nbytes] = '\0';
+    if (sscanf(line, "LOGS %d %llu", &jid, &nbytes_ull) == 2) {
+        size_t nbytes = (size_t)nbytes_ull;
+        char *payload = NULL;
+        if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
+            pthread_mutex_lock(&ctx->proto_mut);
+            _mark_disconnect_locked(ctx);
+            pthread_mutex_unlock(&ctx->proto_mut);
+            return;
         }
 
         pthread_mutex_lock(&ctx->proto_mut);
@@ -101,13 +221,96 @@ static void _route_incoming_line(ClientContext *ctx, const char *line) {
 
         if (ctx->awaiting_reply) {
             ctx->reply_is_logs = true;
-            ctx->logs_job_id = logs_jid;
+            ctx->logs_job_id = jid;
             ctx->logs_nbytes = nbytes;
             ctx->logs_data = payload;
             ctx->has_reply = true;
             pthread_cond_signal(&ctx->reply_cond);
         } else {
             free(payload);
+        }
+        pthread_mutex_unlock(&ctx->proto_mut);
+        return;
+    }
+
+    if (sscanf(line, "FOLLOW %d %llu", &jid, &nbytes_ull) == 2) {
+        size_t nbytes = (size_t)nbytes_ull;
+        char *payload = NULL;
+        if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
+            pthread_mutex_lock(&ctx->proto_mut);
+            _mark_disconnect_locked(ctx);
+            pthread_mutex_unlock(&ctx->proto_mut);
+            return;
+        }
+
+        pthread_mutex_lock(&ctx->follow_mut);
+        bool matches_follow = ctx->follow_active && (ctx->follow_job_id == jid);
+        if (matches_follow) {
+            _push_follow_item_locked(ctx, CLIENT_STREAM_CHUNK, payload, nbytes, NULL);
+            payload = NULL;
+        }
+        pthread_mutex_unlock(&ctx->follow_mut);
+        free(payload);
+
+        pthread_mutex_lock(&ctx->proto_mut);
+        if (ctx->awaiting_reply) {
+            ctx->reply_is_logs = true;
+            ctx->logs_job_id = jid;
+            ctx->logs_nbytes = 0;
+            ctx->logs_data = NULL;
+            ctx->has_reply = true;
+            pthread_cond_signal(&ctx->reply_cond);
+        }
+        pthread_mutex_unlock(&ctx->proto_mut);
+        return;
+    }
+
+    if (sscanf(line, "LOG_CHUNK %d %llu", &jid, &nbytes_ull) == 2) {
+        size_t nbytes = (size_t)nbytes_ull;
+        char *payload = NULL;
+        if (_read_raw_payload(ctx, nbytes, &payload) != 0) {
+            pthread_mutex_lock(&ctx->proto_mut);
+            _mark_disconnect_locked(ctx);
+            pthread_mutex_unlock(&ctx->proto_mut);
+            return;
+        }
+
+        pthread_mutex_lock(&ctx->follow_mut);
+        if (ctx->follow_active && ctx->follow_job_id == jid) {
+            _push_follow_item_locked(ctx, CLIENT_STREAM_CHUNK, payload, nbytes, NULL);
+            payload = NULL;
+        }
+        pthread_mutex_unlock(&ctx->follow_mut);
+        free(payload);
+        return;
+    }
+
+    char end_state[64] = {0};
+    if (sscanf(line, "LOG_END %d %63s", &jid, end_state) == 2) {
+        pthread_mutex_lock(&ctx->follow_mut);
+        if (ctx->follow_active && ctx->follow_job_id == jid) {
+            _push_follow_item_locked(ctx, CLIENT_STREAM_END, NULL, 0, end_state);
+        }
+        pthread_mutex_unlock(&ctx->follow_mut);
+        return;
+    }
+
+    if (strncmp(line, "ERROR ", 6) == 0) {
+        pthread_mutex_lock(&ctx->follow_mut);
+        bool in_follow = ctx->follow_active;
+        if (in_follow) {
+            _push_follow_item_locked(ctx, CLIENT_STREAM_ERROR, NULL, 0, line + 6);
+        }
+        pthread_mutex_unlock(&ctx->follow_mut);
+
+        pthread_mutex_lock(&ctx->proto_mut);
+        if (ctx->awaiting_reply) {
+            snprintf(ctx->reply_line, sizeof(ctx->reply_line), "%s", line);
+            ctx->has_reply = true;
+            pthread_cond_signal(&ctx->reply_cond);
+        } else if (!in_follow) {
+            printf("\r\033[K[Client] %s\n", line + 6);
+            fflush(stdout);
         }
         pthread_mutex_unlock(&ctx->proto_mut);
         return;
@@ -324,6 +527,8 @@ void client__close_connection(ClientContext *ctx) {
     if (!ctx) {
         return;
     }
+    client__follow_end(ctx);
+
     pthread_mutex_lock(&ctx->proto_mut);
     ctx->connected = false;
     free(ctx->logs_data);
