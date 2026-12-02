@@ -93,6 +93,19 @@ typedef struct {
     char favored_user[256];
 } QuotaSkip;
 
+typedef struct {
+    int job_id;
+    char user[256];
+} UnlockedJob;
+
+typedef struct {
+    int job_id;
+    int failed_dep_id;
+    char user[256];
+    ClientSock **log_subs;
+    size_t log_sub_count;
+} CascadedCancel;
+
 static QuotaSkip *prev_quota_skips = NULL;
 static size_t prev_quota_skip_count = 0;
 
@@ -113,6 +126,8 @@ void release_worker_resources(int worker_id, JobDispatch job);
 void check_worker_heartbeats(void);
 void rescue_worker_jobs(int worker_id);
 void notify_users_on_worker(int worker_id, const char *fmt, ...);
+void resolve_dependents_on_complete(int completed_job_id);
+void cascade_cancel_dependents(int failed_job_id);
 
 static double monotonic_now(void) {
     struct timespec ts;
@@ -195,6 +210,273 @@ static int parse_submit_request(const char *buf, const char *user,
     req->job.preemptible = req->preemptible;
     req->job.is_path_cmd = (strchr(req->job.bin, '/') == NULL) ? 1 : 0;
     return 0;
+}
+
+static void dep_list_add_unique(int **deps, size_t *count, size_t *cap, int id) {
+    for (size_t i = 0; i < *count; i++) {
+        if ((*deps)[i] == id) return;
+    }
+    if (*count == *cap) {
+        size_t new_cap = (*cap == 0) ? 8 : (*cap * 2);
+        int *tmp = (int *)realloc(*deps, new_cap * sizeof(int));
+        if (!tmp) error("scheduler: realloc error");
+        *deps = tmp;
+        *cap = new_cap;
+    }
+    (*deps)[(*count)++] = id;
+}
+
+static int resolve_deps_spec_locked(const char *spec, int **out_deps, size_t *out_count,
+                                    char *err_buf, size_t err_cap) {
+    *out_deps = NULL;
+    *out_count = 0;
+    if (!spec || *spec == '\0') {
+        snprintf(err_buf, err_cap, "Empty -depends-on specification");
+        return -1;
+    }
+
+    int *deps = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    const char *p = spec;
+
+    while (1) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == 0 || len >= 64) {
+            free(deps);
+            snprintf(err_buf, err_cap, "Invalid -depends-on specification");
+            return -1;
+        }
+        char tok[64];
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+
+        if (tok[0] == 'g') {
+            int gid = 0;
+            if (parse_positive_int(tok + 1, &gid) < 0) {
+                free(deps);
+                snprintf(err_buf, err_cap, "Invalid group dependency: %s", tok);
+                return -1;
+            }
+            int found_group = 0;
+            for (size_t i = 0; i < job_table->size; i++) {
+                Job *j = job_table->entries[i];
+                if (j->group_id == gid) {
+                    dep_list_add_unique(&deps, &count, &cap, j->job_id);
+                    found_group = 1;
+                }
+            }
+            if (!found_group) {
+                free(deps);
+                snprintf(err_buf, err_cap, "Group %d not found", gid);
+                return -1;
+            }
+        } else {
+            int dep_id = 0;
+            if (parse_positive_int(tok, &dep_id) < 0) {
+                free(deps);
+                snprintf(err_buf, err_cap, "Invalid dependency job ID: %s", tok);
+                return -1;
+            }
+            if (!job_table_get_locked(dep_id)) {
+                free(deps);
+                snprintf(err_buf, err_cap, "Dependency job %d not found", dep_id);
+                return -1;
+            }
+            dep_list_add_unique(&deps, &count, &cap, dep_id);
+        }
+
+        if (!comma) break;
+        p = comma + 1;
+    }
+
+    *out_deps = deps;
+    *out_count = count;
+    return 0;
+}
+
+static int job_has_dep(const Job *j, int dep_id) {
+    for (size_t i = 0; i < j->dep_count; i++) {
+        if (j->deps[i] == dep_id) return 1;
+    }
+    return 0;
+}
+
+static int submit_job_with_deps(const SubmitRequest *req, int *out_job_id,
+                                JobState *out_initial_state, int *out_failed_dep_id,
+                                char *err_buf, size_t err_cap) {
+    pthread_mutex_lock(&queue->mut);
+    pthread_mutex_lock(&job_table->mut);
+
+    int *deps = NULL;
+    size_t dep_count = 0;
+    if (resolve_deps_spec_locked(req->depends_on, &deps, &dep_count, err_buf, err_cap) < 0) {
+        pthread_mutex_unlock(&job_table->mut);
+        pthread_mutex_unlock(&queue->mut);
+        return -2;
+    }
+
+    int failed_dep = -1;
+    int all_completed = 1;
+    for (size_t i = 0; i < dep_count; i++) {
+        Job *d = job_table_get_locked(deps[i]);
+        if (!d) {
+            all_completed = 0;
+            continue;
+        }
+        if (d->state == FAILED || d->state == FAILED_PERMANENT || d->state == CANCELLED) {
+            failed_dep = d->job_id;
+            all_completed = 0;
+            break;
+        }
+        if (d->state != COMPLETED) {
+            all_completed = 0;
+        }
+    }
+
+    if (failed_dep == -1 && all_completed && queue->size >= JOB_QUEUE_LIMIT) {
+        free(deps);
+        pthread_mutex_unlock(&job_table->mut);
+        pthread_mutex_unlock(&queue->mut);
+        return -1;
+    }
+
+    Job tmpl = req->job;
+    if (failed_dep != -1) {
+        tmpl.state = CANCELLED;
+    } else if (all_completed) {
+        tmpl.state = QUEUED;
+        tmpl.queued_at = time(NULL);
+    } else {
+        tmpl.state = WAITING;
+    }
+
+    Job *inserted = job_table_insert_locked(&tmpl);
+    job_set_deps_locked(inserted, deps, dep_count);
+    free(deps);
+
+    if (inserted->state == QUEUED) {
+        if (queue->size == queue->capacity) {
+            int new_cap = queue->capacity * 2;
+            int *tmp = (int *)realloc(queue->job_ids, (size_t)new_cap * sizeof(int));
+            if (!tmp) {
+                pthread_mutex_unlock(&job_table->mut);
+                pthread_mutex_unlock(&queue->mut);
+                error("scheduler: realloc error");
+            }
+            queue->job_ids = tmp;
+            queue->capacity = new_cap;
+        }
+        queue->job_ids[queue->size++] = inserted->job_id;
+    }
+
+    if (out_job_id) *out_job_id = inserted->job_id;
+    if (out_initial_state) *out_initial_state = inserted->state;
+    if (out_failed_dep_id) *out_failed_dep_id = failed_dep;
+
+    pthread_mutex_unlock(&job_table->mut);
+    pthread_mutex_unlock(&queue->mut);
+    return 0;
+}
+
+void resolve_dependents_on_complete(int completed_job_id) {
+    pthread_mutex_lock(&queue->mut);
+    pthread_mutex_lock(&job_table->mut);
+
+    size_t max_u = job_table->size;
+    UnlockedJob *unlocked = max_u > 0 ? (UnlockedJob *)malloc(max_u * sizeof(UnlockedJob)) : NULL;
+    size_t unlocked_count = 0;
+    time_t now = time(NULL);
+
+    if (unlocked) {
+        for (size_t i = 0; i < job_table->size; i++) {
+            Job *j = job_table->entries[i];
+            if (j->state != WAITING || j->dep_count == 0) continue;
+            if (!job_has_dep(j, completed_job_id)) continue;
+
+            int all_done = 1;
+            for (size_t d = 0; d < j->dep_count; d++) {
+                Job *dep = job_table_get_locked(j->deps[d]);
+                if (!dep || dep->state != COMPLETED) {
+                    all_done = 0;
+                    break;
+                }
+            }
+            if (all_done) {
+                j->state = QUEUED;
+                j->queued_at = now;
+                requeue_job_id_locked(j->job_id);
+                unlocked[unlocked_count].job_id = j->job_id;
+                snprintf(unlocked[unlocked_count].user, sizeof(unlocked[unlocked_count].user),
+                         "%s", j->user);
+                unlocked_count++;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&job_table->mut);
+    pthread_mutex_unlock(&queue->mut);
+
+    for (size_t i = 0; i < unlocked_count; i++) {
+        log_line("SCHEDULER", "Job %d WAITING -> QUEUED (dependency satisfied)", unlocked[i].job_id);
+        send_to_user(unlocked[i].user,
+                     "EVENT Job %d moved from WAITING to QUEUED (dependency satisfied).",
+                     unlocked[i].job_id);
+    }
+
+    free(unlocked);
+    if (unlocked_count > 0) {
+        wakeup_scheduler();
+    }
+}
+
+void cascade_cancel_dependents(int failed_job_id) {
+    pthread_mutex_lock(&job_table->mut);
+
+    size_t max_n = job_table->size;
+    int *bfs = max_n > 0 ? (int *)malloc((max_n + 1) * sizeof(int)) : NULL;
+    CascadedCancel *cancelled = max_n > 0 ? (CascadedCancel *)malloc(max_n * sizeof(CascadedCancel)) : NULL;
+    size_t head = 0, tail = 0;
+    size_t cancel_count = 0;
+
+    if (bfs && cancelled) {
+        bfs[tail++] = failed_job_id;
+        while (head < tail) {
+            int dep_id = bfs[head++];
+            for (size_t i = 0; i < job_table->size; i++) {
+                Job *j = job_table->entries[i];
+                if (j->state != WAITING || j->dep_count == 0) continue;
+                if (!job_has_dep(j, dep_id)) continue;
+
+                j->state = CANCELLED;
+                j->worker_id = -1;
+                CascadedCancel *cc = &cancelled[cancel_count++];
+                cc->job_id = j->job_id;
+                cc->failed_dep_id = dep_id;
+                snprintf(cc->user, sizeof(cc->user), "%s", j->user);
+                cc->log_subs = NULL;
+                cc->log_sub_count = 0;
+                job_detach_subscribers_locked(j, &cc->log_subs, &cc->log_sub_count);
+                bfs[tail++] = j->job_id;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&job_table->mut);
+
+    for (size_t i = 0; i < cancel_count; i++) {
+        log_line("SCHEDULER", "Job %d WAITING -> CANCELLED (dependency %d failed)",
+                 cancelled[i].job_id, cancelled[i].failed_dep_id);
+        send_log_end_to_subs(cancelled[i].log_subs, cancelled[i].log_sub_count,
+                             cancelled[i].job_id, CANCELLED);
+        send_to_user(cancelled[i].user,
+                     "EVENT Job %d WAITING -> CANCELLED (dependency %d failed).",
+                     cancelled[i].job_id, cancelled[i].failed_dep_id);
+    }
+
+    free(bfs);
+    free(cancelled);
 }
 
 int main(int argc, char** argv) {
@@ -489,6 +771,7 @@ void* handle_worker(void* arg) {
                     if (!defer) {
                         send_to_user(info.user, "EVENT Job %d COMPLETED successfully.", job_id);
                     }
+                    resolve_dependents_on_complete(job_id);
                     wakeup_scheduler();
                 }
             }
@@ -511,6 +794,7 @@ void* handle_worker(void* arg) {
                     if (!defer) {
                         send_to_user(info.user, "EVENT Job %d FAILED. Reason: %s", job_id, reason);
                     }
+                    cascade_cancel_dependents(job_id);
                     wakeup_scheduler();
                 }
             }
@@ -650,12 +934,41 @@ void* handle_client(void* arg) {
                 continue;
             }
             if (req.has_depends_on) {
+                int job_id = -1;
+                JobState init_state = INVALID;
+                int failed_dep = -1;
+                char dep_err[256] = {0};
+                int res = submit_job_with_deps(&req, &job_id, &init_state, &failed_dep,
+                                               dep_err, sizeof(dep_err));
                 pthread_mutex_lock(&cs->mut);
-                if (cs->closed || cs->fd < 0 ||
-                    send_msg(cs->fd, "ERROR Job dependencies (-depends-on) not yet implemented") < 0) {
+                if (cs->closed || cs->fd < 0) {
                     err = 1;
+                } else if (res == -2) {
+                    if (send_msg(cs->fd, "ERROR %s", dep_err) < 0) err = 1;
+                } else if (res == -1) {
+                    if (send_msg(cs->fd, "QUEUE_FULL") < 0) err = 1;
+                } else {
+                    if (send_msg(cs->fd, "JOB %d", job_id) < 0) err = 1;
                 }
                 pthread_mutex_unlock(&cs->mut);
+                if (res == 0) {
+                    if (init_state == WAITING) {
+                        log_line("SCHEDULER", "Job %d SUBMITTED by %s (WAITING on %s)",
+                                 job_id, user, req.depends_on);
+                    } else if (init_state == QUEUED) {
+                        log_line("SCHEDULER", "Job %d SUBMITTED by %s (dependencies satisfied)",
+                                 job_id, user);
+                        wakeup_scheduler();
+                    } else if (init_state == CANCELLED) {
+                        log_line("SCHEDULER", "Job %d SUBMITTED by %s -> CANCELLED (dependency %d failed)",
+                                 job_id, user, failed_dep);
+                        send_to_user(user,
+                                     "EVENT Job %d WAITING -> CANCELLED (dependency %d failed).",
+                                     job_id, failed_dep);
+                    }
+                } else if (res == -1) {
+                    log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
+                }
                 if (err) break;
                 continue;
             }
@@ -862,7 +1175,6 @@ void* handle_client(void* arg) {
                                  job_id, user);
                         send_to_user(owner, "EVENT Job %d RUNNING -> CANCELLED (requested by %s).",
                                      job_id, user);
-                        wakeup_scheduler();
                     } else {
                         char old_str[32];
                         job_state_to_str(old_state, old_str);
@@ -870,6 +1182,10 @@ void* handle_client(void* arg) {
                                  job_id, old_str, user);
                         send_to_user(owner, "EVENT Job %d %s -> CANCELLED (requested by %s).",
                                      job_id, old_str, user);
+                    }
+                    cascade_cancel_dependents(job_id);
+                    if (old_state == RUNNING) {
+                        wakeup_scheduler();
                     }
                 } else {
                     pthread_mutex_lock(&cs->mut);
@@ -1089,6 +1405,7 @@ void rescue_worker_jobs(int worker_id) {
             send_to_user(rescued[i].user,
                          "EVENT Job %d FAILED_PERMANENT (exceeded %d retry attempts).",
                          rescued[i].job_id, MAX_JOB_ATTEMPTS);
+            cascade_cancel_dependents(rescued[i].job_id);
         } else {
             log_line("SCHEDULER", "Job %d RUNNING -> LOST -> QUEUED (attempt %d)",
                      rescued[i].job_id, rescued[i].attempts);
