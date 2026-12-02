@@ -12,6 +12,22 @@
 #define CLIENT_DISCOVERY_TIMEOUT_MS 2000
 #define CLIENT_MAX_NODES_ROWS 256
 
+typedef enum {
+    CLIENT_STREAM_NONE = 0,
+    CLIENT_STREAM_CHUNK,
+    CLIENT_STREAM_END,
+    CLIENT_STREAM_ERROR,
+    CLIENT_STREAM_DISCONNECT
+} ClientStreamItemKind;
+
+typedef struct ClientStreamItem {
+    ClientStreamItemKind kind;
+    char *data;
+    size_t len;
+    char text[MSG_MAX_LEN];
+    struct ClientStreamItem *next;
+} ClientStreamItem;
+
 typedef struct {
     int job_id;
     char bin[1024];
@@ -37,6 +53,13 @@ typedef struct {
     pthread_mutex_t send_mut;
     pthread_mutex_t proto_mut;
     pthread_cond_t reply_cond;
+
+    pthread_mutex_t follow_mut;
+    pthread_cond_t follow_cond;
+    bool follow_active;
+    int follow_job_id;
+    ClientStreamItem *follow_head;
+    ClientStreamItem *follow_tail;
 
     bool connected;
     bool awaiting_reply;
@@ -65,6 +88,11 @@ int client__connect_and_login(ClientContext *ctx, const char *ip, int port);
 void client__close_connection(ClientContext *ctx);
 int client__start_reader(ClientContext *ctx, pthread_t *out_thread);
 void client__stop_reader(ClientContext *ctx, pthread_t thread);
+
+void client__follow_begin(ClientContext *ctx, int job_id);
+void client__follow_end(ClientContext *ctx);
+ClientStreamItem *client__follow_pop(ClientContext *ctx, bool *out_interrupted);
+void client__stream_item_free(ClientStreamItem *item);
 
 int client__parse_submit_args(int argc, char **argv, ClientSubmitReq *out_req);
 int client__handle_command_line(ClientContext *ctx, char *line);
