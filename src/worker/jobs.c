@@ -32,7 +32,7 @@
 extern char **environ;
 
 //reading job header
-//Both JOB and JOB_CACHED use the same resource fields.
+//Both JOB and JOB_CACHED use the same resource fields
 int parse_job(const char *message, JobRequest *job) {
     if (message == NULL || job == NULL) return -1;
 
@@ -148,8 +148,8 @@ void release_job_slot(WorkerContext *ctx, ActiveJob *job) {
     pthread_mutex_unlock(&ctx->jobs_lock);
 }
 
-//Remove files and nested directories without using nftw.
-//lstat checks a symbolic link itself instead of following its target.
+//Remove files and nested directories without using nftw
+//lstat checks a symbolic link itself instead of following its target
 int remove_job_directory(const char *path) {
     struct stat info;
     if (lstat(path, &info) != 0) {

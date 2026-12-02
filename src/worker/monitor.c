@@ -53,7 +53,7 @@ unsigned long long sample_job_usage(ActiveJob *job, long *faults, double *cpu_ti
     if (result == NULL) {
         return 0;
     }
-    //Process names may contain spaces; fields start after the final ')'.
+    //Process names may contain spaces; fields start after the final ')'
     char *end = strrchr(line, ')');
     if (end == NULL) {
         return 0;
@@ -88,7 +88,7 @@ int stream_job_output(WorkerContext *ctx, ActiveJob *job) {
         return -1;
     }
     off_t end = info.st_size;
-    //Limit each running job's turn; flush everything after completion.
+    //Limit each running job's turn; flush everything after completion
     if (!job->finished && end - job->output_offset > 65536) {
         end = job->output_offset + 65536;
     }
@@ -98,7 +98,7 @@ int stream_job_output(WorkerContext *ctx, ActiveJob *job) {
         off_t remaining = end - job->output_offset;
         size_t amount = remaining < (off_t)sizeof(data) ? (size_t)remaining : sizeof(data);
 
-        //pread does not change the file offset shared with the child.
+        //pread does not change the file offset shared with the child
         ssize_t count = pread(job->output_fd, data, amount, job->output_offset);
         if (count < 0 && errno == EINTR) {
             continue;
@@ -117,13 +117,14 @@ int stream_job_output(WorkerContext *ctx, ActiveJob *job) {
     return 0;
 }
 
+int read_job_error(const ActiveJob *job, char *text, size_t capacity);
 void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t capacity) {
     if (capacity == 0) {
         return;
     }
     reason[0] = '\0';
 
-    //Explain actions taken by the worker before interpreting signal numbers.
+    //Explain actions taken by the worker before interpreting signal numbers
     if (job->cancelled) {
         snprintf(reason, capacity, "Cancelled by scheduler");
         return;
@@ -149,7 +150,7 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
             }
         }
 
-        //An empty reason means successful completion.
+        //An empty reason means successful completion
         return;
     }
     if (WIFSIGNALED(status)) {
@@ -188,7 +189,7 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
     snprintf(reason, capacity, "Unknown termination status");
 }
 
-//Read the last few output bytes without changing the file offset.
+//Read the last few output bytes without changing the file offset
 int read_job_error(const ActiveJob *job, char *text, size_t capacity) {
     struct stat info;
     if (capacity<2 || fstat(job->output_fd,&info)!=0 || info.st_size<=0) return 0;
@@ -200,7 +201,7 @@ int read_job_error(const ActiveJob *job, char *text, size_t capacity) {
         count=pread(job->output_fd,text,amount,offset);
     } while (count<0 && errno==EINTR);
     if (count<=0) return 0;
-    //Keep the diagnosis on one line.
+    //Keep the diagnosis on one line
     for (ssize_t i=0; i<count; i++) {
         if (text[i]<' ' || text[i]>'~') text[i]=' ';
     }
@@ -233,7 +234,7 @@ void *monitor_jobs_loop(void *arg) {
                 continue;
             }
 
-            //Only the monitor reaps children while the connection is active.
+            //Only the monitor reaps children while the connection is active
             pid_t result = wait4(job->pid, &status, WNOHANG, &usage);
             int saved_errno = errno;
 
@@ -276,12 +277,12 @@ void *monitor_jobs_loop(void *arg) {
                 job->cpu_time = cpu_time;
 
                 if (job->migrating) {
-                    //Give the program two seconds to save state and exit.
+                    //Give the program two seconds to save state and exit
                     if (now>=job->migration_deadline) {
                         kill(-job->pid,SIGKILL);
                     }
                 } else {
-                    //sample_job_usage returns RSS in bytes on both platforms.
+                    //sample_job_usage returns RSS in bytes on both platforms
                     if (!job->ram_exceeded && rss>(unsigned long long)job->ram_mb*1048576ULL) {
                         job->ram_exceeded=true;
                         kill(-job->pid,SIGKILL);
@@ -304,7 +305,7 @@ void *monitor_jobs_loop(void *arg) {
                 continue;
             }
 
-            //Stop descendants left running after the main process exits.
+            //Stop descendants left running after the main process exits
             kill(-job->pid, SIGKILL);
 
 #ifdef __APPLE__
@@ -317,7 +318,7 @@ void *monitor_jobs_loop(void *arg) {
                 job->peak_ram = peak;
             }
 
-            //Catch a short-lived job that exceeded RAM between monitor checks.
+            //Catch a short-lived job that exceeded RAM between monitor checks
             if (!cancelled && !preempted && !migrating && job->peak_ram>job->ram_mb) {
                 job->ram_exceeded=true;
             }
