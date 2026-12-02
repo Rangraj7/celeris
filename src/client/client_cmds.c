@@ -49,6 +49,10 @@ int client__parse_submit_args(int argc, char **argv, ClientSubmitReq *out_req) {
     int i = 2;
     while (i < argc) {
         const char *flag = argv[i++];
+        if (strcmp(flag, "-preemptible") == 0) {
+            out_req->preemptible = true;
+            continue;
+        }
         if (i >= argc) {
             return -1;
         }
@@ -78,12 +82,30 @@ int client__parse_submit_args(int argc, char **argv, ClientSubmitReq *out_req) {
             if (_parse_int_range(val, 0, INT_MAX, &out_req->gpu) != 0) {
                 return -1;
             }
+        } else if (strcmp(flag, "-group") == 0) {
+            if (_parse_int_range(val, 1, INT_MAX, &out_req->group_id) != 0) {
+                return -1;
+            }
+            out_req->has_group = true;
+        } else if (strcmp(flag, "-depends-on") == 0) {
+            if (val[0] == '\0' || strlen(val) >= sizeof(out_req->depends_on)) {
+                return -1;
+            }
+            snprintf(out_req->depends_on, sizeof(out_req->depends_on), "%s", val);
+            out_req->has_depends_on = true;
+        } else if (strcmp(flag, "-every") == 0) {
+            if (_parse_int_range(val, 1, INT_MAX, &out_req->every_sec) != 0) {
+                return -1;
+            }
         } else {
             return -1;
         }
     }
 
     if (!has_cores || !has_ram || !has_time || !has_prio) {
+        return -1;
+    }
+    if (out_req->every_sec > 0 && out_req->has_depends_on) {
         return -1;
     }
     return 0;
@@ -117,6 +139,9 @@ static int _send_and_wait_reply(ClientContext *ctx, const char *wire_cmd) {
     ctx->reply_is_nodes = false;
     ctx->nodes_expected = 0;
     ctx->nodes_received = 0;
+    ctx->reply_is_crons = false;
+    ctx->crons_expected = 0;
+    ctx->crons_received = 0;
     ctx->reply_is_logs = false;
     ctx->logs_job_id = 0;
     ctx->logs_nbytes = 0;
@@ -188,18 +213,56 @@ static void _handle_nodes(ClientContext *ctx) {
 static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     ClientSubmitReq req;
     if (client__parse_submit_args(argc, argv, &req) != 0) {
-        printf("Usage: submit <binary> -cores <num> -ram <MB> -time <sec> -prio <1-3> [-gpu <num>]\n");
+        printf("Usage: submit <binary> -cores <num> -ram <MB> -time <sec> -prio <1-3> "
+               "[-gpu <num>] [-group <id>] [-depends-on <spec>] [-preemptible] [-every <sec>]\n");
         fflush(stdout);
         return;
     }
 
-    char wire[sizeof(req.bin) + 128];
+    char wire[MSG_MAX_LEN];
     int n = snprintf(wire, sizeof(wire), "SUBMIT %s %d %d %d %d %d",
                      req.bin, req.cores, req.ram, req.time, req.prio, req.gpu);
-    if (n < 0 || (size_t)n >= sizeof(wire) || (size_t)n >= MSG_MAX_LEN) {
+    if (n < 0 || (size_t)n >= sizeof(wire)) {
         printf("[Client] Submit command too long.\n");
         fflush(stdout);
         return;
+    }
+
+    if (req.has_group) {
+        size_t cur = strlen(wire);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " GROUP %d", req.group_id);
+        if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
+            printf("[Client] Submit command too long.\n");
+            fflush(stdout);
+            return;
+        }
+    }
+    if (req.has_depends_on) {
+        size_t cur = strlen(wire);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " DEPENDS %s", req.depends_on);
+        if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
+            printf("[Client] Submit command too long.\n");
+            fflush(stdout);
+            return;
+        }
+    }
+    if (req.preemptible) {
+        size_t cur = strlen(wire);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " PREEMPTIBLE");
+        if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
+            printf("[Client] Submit command too long.\n");
+            fflush(stdout);
+            return;
+        }
+    }
+    if (req.every_sec > 0) {
+        size_t cur = strlen(wire);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " EVERY %d", req.every_sec);
+        if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
+            printf("[Client] Submit command too long.\n");
+            fflush(stdout);
+            return;
+        }
     }
 
     if (_send_and_wait_reply(ctx, wire) != 0) {
@@ -213,10 +276,13 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
-    int job_id = 0;
-    if (sscanf(reply, "JOB %d", &job_id) == 1) {
+    int id_num = 0;
+    if (sscanf(reply, "JOB %d", &id_num) == 1) {
         printf("[Client] Job submitted.\n");
-        printf("[Client] Job ID assigned: %d\n", job_id);
+        printf("[Client] Job ID assigned: %d\n", id_num);
+    } else if (sscanf(reply, "CRON %d", &id_num) == 1) {
+        printf("[Client] Recurring job registered.\n");
+        printf("[Client] Cron ID assigned: %d\n", id_num);
     } else if (strcmp(reply, "QUEUE_FULL") == 0) {
         printf("[Client] Job queue is full (QUEUE_FULL).\n");
     } else if (strncmp(reply, "ERROR ", 6) == 0) {
@@ -537,6 +603,96 @@ static void _handle_cancel(ClientContext *ctx, int argc, char **argv) {
     fflush(stdout);
 }
 
+static void _handle_migrate(ClientContext *ctx, int argc, char **argv) {
+    int job_id = 0;
+    if (argc != 2 || _parse_int_range(argv[1], 1, INT_MAX, &job_id) != 0) {
+        printf("Usage: migrate <job_id>\n");
+        fflush(stdout);
+        return;
+    }
+
+    char wire[64];
+    snprintf(wire, sizeof(wire), "MIGRATE %d", job_id);
+    if (_send_and_wait_reply(ctx, wire) != 0) {
+        printf("[Client] Connection lost while requesting migration.\n");
+        fflush(stdout);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->proto_mut);
+    char reply[sizeof(ctx->reply_line)];
+    snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    printf("[Client] %s\n", strncmp(reply, "ERROR ", 6) == 0 ? reply + 6 : reply);
+    fflush(stdout);
+}
+
+static void _handle_crons(ClientContext *ctx, int argc, char **argv) {
+    if (argc != 1) {
+        printf("Usage: crons\n");
+        fflush(stdout);
+        return;
+    }
+
+    if (_send_and_wait_reply(ctx, "CRONS") != 0) {
+        printf("[Client] Connection lost while listing crons.\n");
+        fflush(stdout);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->proto_mut);
+    bool is_crons = ctx->reply_is_crons;
+    int count = ctx->crons_received;
+    char fallback_reply[sizeof(ctx->reply_line)];
+    snprintf(fallback_reply, sizeof(fallback_reply), "%s", ctx->reply_line);
+    char rows[CLIENT_MAX_CRONS_ROWS][sizeof(ctx->crons_lines[0])];
+    for (int i = 0; i < count; i++) {
+        snprintf(rows[i], sizeof(rows[i]), "%s", ctx->crons_lines[i]);
+    }
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    if (!is_crons) {
+        printf("[Client] %s\n", strncmp(fallback_reply, "ERROR ", 6) == 0 ? fallback_reply + 6 : fallback_reply);
+        fflush(stdout);
+        return;
+    }
+
+    if (count == 0) {
+        printf("[Client] No active recurring jobs.\n");
+    } else {
+        for (int i = 0; i < count; i++) {
+            printf("%s\n", rows[i]);
+        }
+    }
+    fflush(stdout);
+}
+
+static void _handle_cancel_cron(ClientContext *ctx, int argc, char **argv) {
+    int cron_id = 0;
+    if (argc != 2 || _parse_int_range(argv[1], 1, INT_MAX, &cron_id) != 0) {
+        printf("Usage: cancel-cron <cron_id>\n");
+        fflush(stdout);
+        return;
+    }
+
+    char wire[64];
+    snprintf(wire, sizeof(wire), "CANCEL_CRON %d", cron_id);
+    if (_send_and_wait_reply(ctx, wire) != 0) {
+        printf("[Client] Connection lost while cancelling cron.\n");
+        fflush(stdout);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->proto_mut);
+    char reply[sizeof(ctx->reply_line)];
+    snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    printf("[Client] %s\n", strncmp(reply, "ERROR ", 6) == 0 ? reply + 6 : reply);
+    fflush(stdout);
+}
+
 int client__handle_command_line(ClientContext *ctx, char *line) {
     char *argv[64];
     int argc = 0;
@@ -567,8 +723,15 @@ int client__handle_command_line(ClientContext *ctx, char *line) {
         _handle_logs(ctx, argc, argv);
     } else if (strcmp(argv[0], "cancel") == 0) {
         _handle_cancel(ctx, argc, argv);
+    } else if (strcmp(argv[0], "migrate") == 0) {
+        _handle_migrate(ctx, argc, argv);
+    } else if (strcmp(argv[0], "crons") == 0) {
+        _handle_crons(ctx, argc, argv);
+    } else if (strcmp(argv[0], "cancel-cron") == 0) {
+        _handle_cancel_cron(ctx, argc, argv);
     } else {
-        printf("Unknown command '%s'. Available commands: nodes, submit, status, logs, cancel\n", argv[0]);
+        printf("Unknown command '%s'. Available commands: nodes, submit, status, logs, cancel, migrate, crons, cancel-cron\n",
+               argv[0]);
         fflush(stdout);
     }
 

@@ -11,6 +11,7 @@
 #define CLIENT_DISCOVERY_RETRIES 3
 #define CLIENT_DISCOVERY_TIMEOUT_MS 2000
 #define CLIENT_MAX_NODES_ROWS 256
+#define CLIENT_MAX_CRONS_ROWS 256
 
 typedef enum {
     CLIENT_STREAM_NONE = 0,
@@ -36,6 +37,12 @@ typedef struct {
     int time;
     int prio;
     int gpu;
+    int group_id;
+    bool has_group;
+    char depends_on[512];
+    bool has_depends_on;
+    bool preemptible;
+    int every_sec;
 } ClientSubmitReq;
 
 typedef struct {
@@ -70,6 +77,11 @@ typedef struct {
     int nodes_expected;
     int nodes_received;
     char nodes_lines[CLIENT_MAX_NODES_ROWS][MSG_MAX_LEN];
+
+    bool reply_is_crons;
+    int crons_expected;
+    int crons_received;
+    char crons_lines[CLIENT_MAX_CRONS_ROWS][MSG_MAX_LEN];
 
     bool reply_is_logs;
     int logs_job_id;
