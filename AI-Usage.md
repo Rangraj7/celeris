@@ -3,3 +3,7 @@ https://claude.ai/share/05519ac5-6aec-467b-8f5d-970d923f2b2f
 https://claude.ai/share/d34ec24c-c1e5-4220-8ead-58cf41a007cc
 
 Generating boilerplate and explaining requirements: https://share.gemini.google/QGPjBbtHp5o7
+
+https://share.gemini.google/cT1NqnUUwUkJ
+
+https://share.gemini.google/7lmuH1EaFUvv
