@@ -186,10 +186,12 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
 
 void *monitor_jobs_loop(void *arg) {
     WorkerContext *ctx = arg;
+
     while (1) {
         pthread_mutex_lock(&ctx->jobs_lock);
         bool stopping = ctx->monitor_stopping;
         pthread_mutex_unlock(&ctx->jobs_lock);
+
         if (stopping) {
             return NULL;
         }
@@ -198,13 +200,15 @@ void *monitor_jobs_loop(void *arg) {
             ActiveJob *job = &ctx->jobs[i];
             struct rusage usage = {0};
             int status = 0;
+
             pthread_mutex_lock(&ctx->jobs_lock);
 
             if (!job->active || job->pid <= 0) {
                 pthread_mutex_unlock(&ctx->jobs_lock);
                 continue;
             }
-            //Only this thread reaps children while the session is active.
+
+            //Only the monitor reaps children while the connection is active.
             pid_t result = wait4(job->pid, &status, WNOHANG, &usage);
             int saved_errno = errno;
 
@@ -212,55 +216,74 @@ void *monitor_jobs_loop(void *arg) {
                 job->finished = true;
                 ctx->active_jobs--;
             }
-            //Read this flag while holding the lock used by cancel_job().
+
             bool cancelled = job->cancelled;
             bool preempted = job->preempted;
+            bool migrating = job->migrating;
+
             pthread_mutex_unlock(&ctx->jobs_lock);
+
             if (result < 0) {
                 if (saved_errno == EINTR) {
                     continue;
                 }
+
                 shutdown(ctx->sched_fd, SHUT_RDWR);
                 return NULL;
             }
+
             double now = job_now();
 
             if (result == 0) {
                 long faults = job->page_faults;
                 double cpu_time = job->cpu_time;
                 unsigned long long rss = sample_job_usage(job, &faults, &cpu_time);
+
                 pthread_mutex_lock(&ctx->jobs_lock);
+
                 job->cur_ram = memory_mb(rss);
 
                 if (job->cur_ram > job->peak_ram) {
                     job->peak_ram = job->cur_ram;
                 }
+
                 job->page_faults = faults;
                 job->cpu_time = cpu_time;
-                pthread_mutex_unlock(&ctx->jobs_lock);
-                //Wall-clock time also includes time spent sleeping.
-                if (!job->timed_out && now - job->start_time >= job->time_limit_sec) {
-                    job->timed_out = true;
-                    kill(-job->pid, SIGKILL);
-                }
+
+                if (job->migrating) {
+                    //The program has had two seconds to save state and exit.
+                    if (now>=job->migration_deadline) {
+                        kill(-job->pid,SIGKILL);
+                    }
+                } else {
+                    if (!job->timed_out && now-job->start_time>=job->time_limit_sec) {
+                        job->timed_out=true;
+                        kill(-job->pid,SIGKILL);
+                    }
 
 #ifdef __APPLE__
-                if (!job->ram_exceeded && rss > (unsigned long long)job->ram_mb * 1048576ULL) {
-                    job->ram_exceeded = true;
-                    kill(-job->pid, SIGKILL);
-                }
+                    if (!job->ram_exceeded && rss>(unsigned long long)job->ram_mb*1048576ULL) {
+                        job->ram_exceeded=true;
+                        kill(-job->pid,SIGKILL);
+                    }
 #endif
+                }
+
+                pthread_mutex_unlock(&ctx->jobs_lock);
+
                 if (now - job->last_output >= 0.5) {
                     if (send_job_checkpoint(ctx, job) != 0 || stream_job_output(ctx, job) != 0) {
                         shutdown(ctx->sched_fd, SHUT_RDWR);
                         return NULL;
                     }
+
                     job->last_output = now;
                 }
+
                 continue;
             }
 
-            //Stop ordinary descendants left after the main process exits.
+            //Stop descendants left running after the main process exits.
             kill(-job->pid, SIGKILL);
 
 #ifdef __APPLE__
@@ -268,23 +291,28 @@ void *monitor_jobs_loop(void *arg) {
 #else
             int peak = memory_mb((unsigned long long)usage.ru_maxrss * 1024ULL);
 #endif
+
             if (peak > job->peak_ram) {
                 job->peak_ram = peak;
             }
-            //Send the final output before reporting DONE or FAIL.
-            if (send_job_checkpoint(ctx, job) != 0 || stream_job_output(ctx, job) != 0) {
+
+            //Migration requires confirmation that the final checkpoint was sent.
+            int checkpoint_result=migrating?flush_job_checkpoint(ctx,job):send_job_checkpoint(ctx,job);
+
+            if (checkpoint_result != 0 || stream_job_output(ctx, job) != 0) {
                 shutdown(ctx->sched_fd, SHUT_RDWR);
                 return NULL;
             }
+
             int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
             char reason[160];
             get_job_diagnosis(job, status, reason, sizeof(reason));
 
-            //The scheduler already marked a cancelled job CANCELLED.
-            //Do not report it as a normal completion or failure.
             char tag[32];
             snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
-            if (!cancelled && !preempted) {
+
+            //These scheduler actions must not become ordinary DONE/FAIL results.
+            if (!cancelled && !preempted && !migrating) {
                 char header[256];
 
                 if (reason[0] == '\0') {
@@ -292,9 +320,11 @@ void *monitor_jobs_loop(void *arg) {
                 } else {
                     snprintf(header, sizeof(header), "FAIL %d %d %d %s", job->job_id, exit_code, job->peak_ram, reason);
                 }
+
                 if (send_job_message(ctx, header, NULL, 0) != 0) {
                     return NULL;
                 }
+
                 if (reason[0] == '\0') {
                     log_line(tag, "Job %d COMPLETED.", job->job_id);
                 } else {
@@ -302,14 +332,32 @@ void *monitor_jobs_loop(void *arg) {
                 }
             } else if (preempted) {
                 log_line(tag, "Job %d PREEMPTED. Process reaped.", job->job_id);
-            } else {
+            } else if (cancelled) {
                 log_line(tag, "Job %d CANCELLED. Process reaped.", job->job_id);
             }
+
             close(job->output_fd);
-            job->output_fd = -1;    
+            job->output_fd = -1;
+
             if (remove_job_directory(job->work_dir) != 0) {
+                if (migrating) {
+                    shutdown(ctx->sched_fd,SHUT_RDWR);
+                    return NULL;
+                }
+
                 log_line("WORKER", "Could not fully clean job %d.", job->job_id);
             }
+
+            //Acknowledge only after final transfers and directory cleanup.
+            if (migrating) {
+                char header[80];
+                snprintf(header,sizeof(header),"MIGRATED %d",job->job_id);
+
+                if (send_job_message(ctx,header,NULL,0)!=0) return NULL;
+
+                log_line(tag,"Job %d MIGRATED. Final state sent and directory removed.",job->job_id);
+            }
+
             release_job_slot(ctx, job);
         }
 

@@ -322,3 +322,22 @@ int send_job_checkpoint(WorkerContext *ctx, ActiveJob *job) {
 
     return 0;
 }
+
+//Confirm that the final state was uploaded before acknowledging migration.
+int flush_job_checkpoint(WorkerContext *ctx, ActiveJob *job) {
+    if (send_job_checkpoint(ctx,job)!=0) return -1;
+
+    struct stat info;
+
+    if (fstatat(job->checkpoint_fd,"state",&info,AT_SYMLINK_NOFOLLOW)!=0) {
+        return errno==ENOENT?0:-1;
+    }
+
+    if (!S_ISREG(info.st_mode)) return 0;
+
+    if (!job->checkpoint_seen || !checkpoint_same_version(&info,&job->checkpoint_stat)) {
+        return -1;
+    }
+
+    return 0;
+}

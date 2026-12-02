@@ -206,6 +206,31 @@ void clamp_hardware_limits(WorkerContext *ctx) {
         }
 }
 
+//Returns 1 for a complete message, 0 for incomplete input, -1 for an error.
+int read_worker_message(msg_reader_t *reader, char *message, size_t capacity) {
+    if (memchr(reader->data,'\n',reader->len)==NULL) {
+        if (reader->len==sizeof(reader->data)) return -1;
+
+        ssize_t n=recv(reader->sock,reader->data+reader->len,sizeof(reader->data)-reader->len,MSG_DONTWAIT);
+
+        if (n<0) {
+            if (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK) return 0;
+            return -1;
+        }
+
+        if (n==0) return -1;
+
+        reader->len+=(size_t)n;
+    }
+
+    if (memchr(reader->data,'\n',reader->len)==NULL) {
+        return reader->len==sizeof(reader->data)?-1:0;
+    }
+
+    //A complete header is buffered, so recv_msg will not block.
+    return recv_msg(reader,message,capacity)==1?1:-1;
+}
+
 int main(int argc, char **argv) {
     WorkerContext ctx;
 
@@ -369,45 +394,65 @@ int main(int argc, char **argv) {
                 break;
             }
 
-            if (buffered_message || (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                if (recv_msg(&ctx.reader, message, sizeof(message)) != 1) {
+                        if (buffered_message || (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                int received=read_worker_message(&ctx.reader,message,sizeof(message));
+
+                if (received<0) {
                     drained = draining && !worker_jobs_pending(&ctx);
                     break;
                 }
-                if(strncmp(message, "CHECKPOINT ", 11)==0){
-                    if (receive_job_checkpoint(&ctx,message)!=0) {
-                        log_line(tag,"Could not receive checkpoint.");
-                        break;
+
+                if (received==1) {
+                    if(strncmp(message,"CHECKPOINT ",11)==0){
+                        if (receive_job_checkpoint(&ctx,message)!=0) {
+                            log_line(tag,"Could not receive checkpoint.");
+                            break;
+                        }
+                    }else if(strncmp(message,"JOB ",4)==0 || strncmp(message,"JOB_CACHED ",11)==0){
+                        //An assignment sent before DRAIN may still arrive.
+                        if (handle_job_message(&ctx,message)!=0) {
+                            log_line(tag,"Could not receive or start job.");
+                            break;
+                        }
+                    }else if(strncmp(message,"CANCEL ",7)==0 || strncmp(message,"PREEMPT ",8)==0 || strncmp(message,"MIGRATE ",8)==0){
+                        bool preempting=strncmp(message,"PREEMPT ",8)==0;
+                        bool migrating=strncmp(message,"MIGRATE ",8)==0;
+
+                        const char *action_name="CANCEL";
+                        if (preempting) action_name="PREEMPT";
+                        if (migrating) action_name="MIGRATE";
+
+                        const char *text=message+((preempting || migrating)?8:7);
+                        char *end;
+
+                        errno=0;
+                        long long job_id=strtoll(text,&end,10);
+
+                        if (errno!=0 || end==text || *end!='\0' || job_id<1 || job_id>INT_MAX) {
+                            log_line(tag,"Invalid %s message: %s",action_name,message);
+                            continue;
+                        }
+
+                        int result;
+
+                        if (migrating) result=migrate_job(&ctx,(int)job_id);
+                        else if (preempting) result=preempt_job(&ctx,(int)job_id);
+                        else result=cancel_job(&ctx,(int)job_id);
+
+                        if (result<0) {
+                            log_line(tag,"Could not process %s for job %d.",action_name,(int)job_id);
+                            break;
+                        }
+
+                        if (result==1) {
+                            log_line(tag,"Job %d is no longer running here.",(int)job_id);
+                        }
+                    }else{
+                        log_line(tag,"Received: %s",message);
                     }
-                }else if(strncmp(message, "JOB ", 4)==0 || strncmp(message, "JOB_CACHED ", 11)==0){
-                //An assignment already dispatched before DRAIN may still arrive.
-                if (handle_job_message(&ctx, message) != 0) {
-                    log_line(tag, "Could not receive or start job.");
-                    break;
+
+                    last_message = job_now();
                 }
-                }else if(strncmp(message, "CANCEL ", 7)==0 || strncmp(message, "PREEMPT ", 8)==0){
-                    bool preempting = strncmp(message, "PREEMPT ", 8)==0;
-                    const char *action_name = preempting ? "PREEMPT" : "CANCEL";
-                    const char *text = message + (preempting ? 8 : 7);
-                    char *end;
-                    errno = 0;
-                    long long job_id = strtoll(text, &end, 10);
-                    if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
-                        log_line(tag, "Invalid %s message: %s", action_name, message);
-                        continue;
-                    }
-                    int result = preempting ? preempt_job(&ctx, (int)job_id) : cancel_job(&ctx, (int)job_id);
-                    if (result < 0) {
-                        log_line(tag, "Could not process %s for job %d.", action_name, (int)job_id);
-                        break;
-                    }
-                    if (result == 1) {
-                        log_line(tag, "Job %d is no longer running here.", (int)job_id);
-                    }
-                }else{
-                    log_line(tag, "Received: %s", message);
-                }
-                last_message = job_now();
             }
 
             if (stdin_open && (fds[1].revents & (POLLIN | POLLHUP))) {

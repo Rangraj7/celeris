@@ -24,6 +24,8 @@ typedef struct {
     bool finished;
     bool cancelled;
     bool preempted;
+    bool migrating;
+    double migration_deadline;
 
     int cores;
     int ram_mb;
@@ -120,4 +122,6 @@ int send_job_checkpoint(WorkerContext *ctx, ActiveJob *job);
 void close_job_checkpoint(ActiveJob *job);
 void discard_job_checkpoint(WorkerContext *ctx, int job_id);
 
+int migrate_job(WorkerContext *ctx, int job_id);
+int flush_job_checkpoint(WorkerContext *ctx, ActiveJob *job);
 #endif

@@ -461,6 +461,50 @@ int preempt_job(WorkerContext *ctx, int job_id) {
     }
 }
 
+//The monitor still handles waiting for children, final output and cleanup.
+int migrate_job(WorkerContext *ctx, int job_id) {
+    pthread_mutex_lock(&ctx->jobs_lock);
+
+    for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+        ActiveJob *job=&ctx->jobs[i];
+
+        if (!job->active || job->pid<=0 || job->finished || job->job_id!=job_id) continue;
+
+        if (job->cancelled || job->preempted) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return 1;
+        }
+
+        //Give the program a chance to save its final checkpoint.
+        int result=kill(-job->pid,SIGTERM);
+
+        if (result<0 && errno==ESRCH) {
+            result=kill(job->pid,SIGTERM);
+        }
+
+        if (result<0 && errno!=ESRCH) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return -1;
+        }
+
+        job->migrating=true;
+        job->migration_deadline=job_now()+2.0;
+
+        //Wait until the monitor finishes cleanup before accepting another JOB.
+        while (job->active && !ctx->monitor_stopping) {
+            pthread_cond_wait(&ctx->jobs_changed,&ctx->jobs_lock);
+        }
+
+        result=ctx->monitor_stopping?-1:0;
+        pthread_mutex_unlock(&ctx->jobs_lock);
+
+        return result;
+    }
+
+    pthread_mutex_unlock(&ctx->jobs_lock);
+    return 1;
+}
+
 int handle_job_message(WorkerContext *ctx, const char *message) {
     JobRequest request;
 
