@@ -932,6 +932,7 @@ void* handle_worker(void* arg) {
                 Job *j = job_table_get_locked(job_id);
                 if (j && j->state == RUNNING && j->worker_id == worker_id) {
                     dispatch = job_make_dispatch(j);
+                    job_dispatch_copy_ckpt_locked(&dispatch, j);
                     active = 1;
                 }
                 pthread_mutex_unlock(&job_table->mut);
@@ -956,6 +957,84 @@ void* handle_worker(void* arg) {
                         job_dispatch_free(&rargs->dispatch);
                         free(rargs);
                     }
+                }
+            }
+        } else if (tok != NULL && !strcmp(tok, "CHECKPOINT")) {
+            int job_id = 0;
+            size_t nbytes = 0;
+            if (sscanf(buf, "CHECKPOINT %d %zu", &job_id, &nbytes) == 2) {
+                char *data = NULL;
+                int disc = 0;
+                if (nbytes > 0) {
+                    data = (char *)malloc(nbytes);
+                    if (!data) error("scheduler: malloc error");
+                    if (!recv_bytes(&reader, data, nbytes)) {
+                        free(data);
+                        disc = 1;
+                    }
+                }
+                if (disc) break;
+                int ckpt_num = job_table_save_checkpoint(job_id, worker_id, data, nbytes);
+                if (ckpt_num < 0) {
+                    free(data);
+                } else {
+                    log_line("SCHEDULER", "Job %d checkpoint #%d saved (%zu bytes, Worker %d)",
+                             job_id, ckpt_num, nbytes, worker_id);
+                }
+            }
+        } else if (tok != NULL && !strcmp(tok, "MIGRATED")) {
+            int job_id = 0;
+            if (sscanf(buf, "MIGRATED %d", &job_id) == 1) {
+                int migrated = 0;
+                int ckpt_num = 0;
+                char owner[256] = {0};
+                pthread_mutex_lock(&queue->mut);
+                pthread_mutex_lock(&job_table->mut);
+                Job *j = job_table_get_locked(job_id);
+                if (j && j->state == RUNNING && j->worker_id == worker_id && j->migrating) {
+                    pthread_mutex_lock(&worker_vec_mut);
+                    for (size_t i = 0; i < worker_vec->size; i++) {
+                        if (worker_vec->workers[i].id == worker_id) {
+                            Worker *w = &worker_vec->workers[i];
+                            if (w->state != DEAD) {
+                                w->jobs--;
+                                w->free_cores += j->cores;
+                                w->free_ram += j->ram;
+                                w->free_gpu += j->gpu;
+                            }
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&worker_vec_mut);
+
+                    j->state = QUEUED;
+                    j->worker_id = -1;
+                    j->migrating = 0;
+                    j->migrate_exclude_worker = worker_id;
+                    if (j->attempts > 0) j->attempts--;
+                    j->queued_at = time(NULL);
+                    j->running_notified = 0;
+                    j->pending_finish = 0;
+                    j->cur_ram = 0;
+                    j->peak_ram = 0;
+                    j->page_faults = 0;
+                    j->cpu_time = 0.0;
+                    release_preemption_holds_locked(j->job_id);
+                    ckpt_num = j->ckpt_num;
+                    snprintf(owner, sizeof(owner), "%s", j->user);
+                    requeue_job_id_locked(j->job_id);
+                    migrated = 1;
+                }
+                pthread_mutex_unlock(&job_table->mut);
+                pthread_mutex_unlock(&queue->mut);
+
+                if (migrated) {
+                    log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (migrated off Worker %d, checkpoint #%d)",
+                             job_id, worker_id, ckpt_num);
+                    send_to_user(owner,
+                                 "EVENT Job %d stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%d.",
+                                 job_id, worker_id, ckpt_num);
+                    wakeup_scheduler();
                 }
             }
         } else if (tok != NULL && !strcmp(tok, "OUTPUT")) {
@@ -1275,6 +1354,118 @@ void* handle_client(void* arg) {
                 pthread_mutex_unlock(&cs->mut);
             }
             if (err) break;
+        } else if (tok != NULL && !strcmp(tok, "MIGRATE")) {
+            int job_id = 0;
+            int err = 0;
+            if (sscanf(buf, "MIGRATE %d", &job_id) == 1) {
+                int found = 0;
+                int started = 0;
+                int already_migrating = 0;
+                int target_worker_id = -1;
+                int ckpt_num = 0;
+                JobState cur_state = INVALID;
+                WorkerSock *target_ws = NULL;
+
+                pthread_mutex_lock(&job_table->mut);
+                Job *j = job_table_get_locked(job_id);
+                if (j) {
+                    found = 1;
+                    cur_state = j->state;
+                    if (j->state == RUNNING) {
+                        if (j->migrating) {
+                            already_migrating = 1;
+                        } else {
+                            pthread_mutex_lock(&worker_vec_mut);
+                            for (size_t i = 0; i < worker_vec->size; i++) {
+                                if (worker_vec->workers[i].id == j->worker_id) {
+                                    Worker *w = &worker_vec->workers[i];
+                                    if (w->state != DEAD && w->sock != NULL) {
+                                        target_ws = w->sock;
+                                        worker_sock_retain(target_ws);
+                                        target_worker_id = w->id;
+                                    }
+                                    break;
+                                }
+                            }
+                            pthread_mutex_unlock(&worker_vec_mut);
+                            if (target_ws) {
+                                j->migrating = 1;
+                                ckpt_num = j->ckpt_num;
+                                started = 1;
+                            }
+                        }
+                    }
+                }
+                pthread_mutex_unlock(&job_table->mut);
+
+                if (started) {
+                    pthread_mutex_lock(&target_ws->mut);
+                    if (!target_ws->closed && target_ws->fd >= 0) {
+                        if (send_msg(target_ws->fd, "MIGRATE %d", job_id) < 0) {
+                            shutdown(target_ws->fd, SHUT_RDWR);
+                        }
+                    }
+                    pthread_mutex_unlock(&target_ws->mut);
+                    worker_sock_release(target_ws);
+
+                    pthread_mutex_lock(&cs->mut);
+                    if (cs->closed || cs->fd < 0 ||
+                        send_msg(cs->fd, "MIGRATING %d %d %d", job_id, target_worker_id, ckpt_num) < 0) {
+                        err = 1;
+                    }
+                    pthread_mutex_unlock(&cs->mut);
+                    log_line("SCHEDULER", "Job %d migration requested by %s (Worker %d, checkpoint #%d)",
+                             job_id, user, target_worker_id, ckpt_num);
+                } else {
+                    pthread_mutex_lock(&cs->mut);
+                    if (cs->closed || cs->fd < 0) {
+                        err = 1;
+                    } else if (!found) {
+                        if (send_msg(cs->fd, "ERROR Job %d not found", job_id) < 0) err = 1;
+                    } else if (already_migrating) {
+                        if (send_msg(cs->fd, "ERROR Job %d cannot be migrated (state: MIGRATING)", job_id) < 0) err = 1;
+                    } else {
+                        char state_str[32];
+                        job_state_to_str(cur_state, state_str);
+                        if (send_msg(cs->fd, "ERROR Job %d cannot be migrated (state: %s)",
+                                     job_id, state_str) < 0) err = 1;
+                    }
+                    pthread_mutex_unlock(&cs->mut);
+                }
+            } else {
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0 ||
+                    send_msg(cs->fd, "ERROR Invalid MIGRATE syntax") < 0) {
+                    err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+            }
+            if (err) break;
+        } else if (tok != NULL && !strcmp(tok, "CKPT_STATUS")) {
+            int job_id = 0;
+            int err = 0;
+            if (sscanf(buf, "CKPT_STATUS %d", &job_id) == 1) {
+                JobCkptStatus st;
+                int found = (job_table_get_ckpt_status(job_id, &st) == 0);
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0) {
+                    err = 1;
+                } else if (!found) {
+                    if (send_msg(cs->fd, "ERROR Job %d not found", job_id) < 0) err = 1;
+                } else {
+                    if (send_msg(cs->fd, "CKPT_STATUS %d %d %zu %ld",
+                                 job_id, st.ckpt_num, st.size_bytes, st.age_sec) < 0) err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+            } else {
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0 ||
+                    send_msg(cs->fd, "ERROR Invalid CKPT_STATUS syntax") < 0) {
+                    err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+            }
+            if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
             pthread_mutex_lock(&worker_vec_mut);
             size_t total = worker_vec->size;
@@ -1399,6 +1590,8 @@ void* handle_client(void* arg) {
                         job->state = CANCELLED;
                         job->worker_id = -1;
                         job->held_by_job_id = 0;
+                        job->migrating = 0;
+                        job->migrate_exclude_worker = -1;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         released_holds = release_preemption_holds_locked(job_id);
                         cancelled = 1;
@@ -1406,6 +1599,8 @@ void* handle_client(void* arg) {
                         job->state = CANCELLED;
                         job->worker_id = -1;
                         job->held_by_job_id = 0;
+                        job->migrating = 0;
+                        job->migrate_exclude_worker = -1;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         cancelled = 1;
                     } else if (job->state == RUNNING) {
@@ -1413,6 +1608,8 @@ void* handle_client(void* arg) {
                         job->state = CANCELLED;
                         job->worker_id = -1;
                         job->held_by_job_id = 0;
+                        job->migrating = 0;
+                        job->migrate_exclude_worker = -1;
                         job->cur_ram = 0;
                         job->running_notified = 0;
                         job->pending_finish = 0;
@@ -1664,6 +1861,8 @@ void rescue_worker_jobs(int worker_id) {
             add_unique_user(users, &user_count, j->user);
             j->state = LOST;
             j->worker_id = -1;
+            j->migrating = 0;
+            j->migrate_exclude_worker = -1;
             j->cur_ram = 0;
             j->running_notified = 0;
             j->pending_finish = 0;
@@ -2248,6 +2447,7 @@ void run_schedule_pass(void) {
         job->migrate_exclude_worker = -1;
 
         pd->dispatch = job_make_dispatch(job);
+        job_dispatch_copy_ckpt_locked(&pd->dispatch, job);
     }
 
     pthread_mutex_unlock(&worker_vec_mut);
@@ -2353,6 +2553,7 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
 
     int failed = 0;
     int aborted = 0;
+    int sent_ckpt = 0;
     int sent_full_cached = 0;
     int sent_cache_hit = 0;
 
@@ -2370,46 +2571,59 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
         if (!failed) {
             if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
                 aborted = 1;
-            } else if (use_cache) {
-                if (already_cached) {
-                    if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s 0",
-                                 job.job_id, job.bin, job.cores, job.ram,
-                                 job.time, job.gpu, job.user, job.bin_hash) < 0) {
+            } else {
+                if (job.ckpt_data != NULL && job.ckpt_size > 0) {
+                    if (send_msg(ws->fd, "CHECKPOINT %d %zu", job.job_id, job.ckpt_size) < 0 ||
+                        send_bytes(ws->fd, job.ckpt_data, job.ckpt_size) < 0) {
                         shutdown(ws->fd, SHUT_RDWR);
                         failed = 1;
                     } else {
-                        sent_cache_hit = 1;
-                    }
-                } else {
-                    if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s %zu",
-                                 job.job_id, job.bin, job.cores, job.ram,
-                                 job.time, job.gpu, job.user, job.bin_hash, file_size) < 0) {
-                        shutdown(ws->fd, SHUT_RDWR);
-                        failed = 1;
-                    } else if (fp != NULL && file_size > 0) {
-                        char chunk[MSG_MAX_LEN];
-                        size_t rem = file_size;
-                        while (rem > 0) {
-                            size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
-                            size_t got = fread(chunk, 1, to_read, fp);
-                            if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
-                                shutdown(ws->fd, SHUT_RDWR);
-                                failed = 1;
-                                break;
-                            }
-                            rem -= got;
-                        }
-                    }
-                    if (!failed) {
-                        sent_full_cached = 1;
+                        sent_ckpt = 1;
                     }
                 }
-            } else {
-                if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s 0",
-                             job.job_id, job.bin, job.cores, job.ram,
-                             job.time, job.gpu, job.user) < 0) {
-                    shutdown(ws->fd, SHUT_RDWR);
-                    failed = 1;
+                if (!failed) {
+                    if (use_cache) {
+                        if (already_cached) {
+                            if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s 0",
+                                         job.job_id, job.bin, job.cores, job.ram,
+                                         job.time, job.gpu, job.user, job.bin_hash) < 0) {
+                                shutdown(ws->fd, SHUT_RDWR);
+                                failed = 1;
+                            } else {
+                                sent_cache_hit = 1;
+                            }
+                        } else {
+                            if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s %zu",
+                                         job.job_id, job.bin, job.cores, job.ram,
+                                         job.time, job.gpu, job.user, job.bin_hash, file_size) < 0) {
+                                shutdown(ws->fd, SHUT_RDWR);
+                                failed = 1;
+                            } else if (fp != NULL && file_size > 0) {
+                                char chunk[MSG_MAX_LEN];
+                                size_t rem = file_size;
+                                while (rem > 0) {
+                                    size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
+                                    size_t got = fread(chunk, 1, to_read, fp);
+                                    if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
+                                        shutdown(ws->fd, SHUT_RDWR);
+                                        failed = 1;
+                                        break;
+                                    }
+                                    rem -= got;
+                                }
+                            }
+                            if (!failed) {
+                                sent_full_cached = 1;
+                            }
+                        }
+                    } else {
+                        if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s 0",
+                                     job.job_id, job.bin, job.cores, job.ram,
+                                     job.time, job.gpu, job.user) < 0) {
+                            shutdown(ws->fd, SHUT_RDWR);
+                            failed = 1;
+                        }
+                    }
                 }
             }
         }
@@ -2432,6 +2646,10 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
         worker_send_failure(worker_id, job);
         release_preemption_holds(job.job_id);
     } else {
+        if (sent_ckpt) {
+            log_line("SCHEDULER", "Job %d: sent checkpoint (%zu bytes) -> Worker %d",
+                     job.job_id, job.ckpt_size, worker_id);
+        }
         if (sent_full_cached) {
             worker_cache_add_by_id(worker_id, job.bin_hash);
             log_line("SCHEDULER", "Job %d: sent %s (%zu bytes, sha256 %.8s...) -> Worker %d",

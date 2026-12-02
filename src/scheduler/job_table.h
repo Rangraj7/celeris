@@ -93,6 +93,12 @@ typedef struct {
 } JobStatus;
 
 typedef struct {
+    int ckpt_num;
+    size_t size_bytes;
+    long age_sec;
+} JobCkptStatus;
+
+typedef struct {
     pthread_mutex_t mut;
     Job **entries;
     size_t size;
@@ -239,6 +245,45 @@ static inline void job_table_update_telemetry_locked(int job_id, int worker_id,
     }
     j->page_faults = page_faults;
     j->cpu_time = cpu_time;
+}
+
+static inline int job_table_save_checkpoint(int job_id, int worker_id,
+                                            char *data, size_t size) {
+    int ckpt_num = -1;
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (j && j->state == RUNNING && j->worker_id == worker_id) {
+        free(j->ckpt_data);
+        j->ckpt_data = data;
+        j->ckpt_size = size;
+        j->ckpt_num++;
+        j->ckpt_time = time(NULL);
+        ckpt_num = j->ckpt_num;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return ckpt_num;
+}
+
+static inline int job_table_get_ckpt_status(int job_id, JobCkptStatus *out) {
+    pthread_mutex_lock(&job_table->mut);
+    Job *j = job_table_get_locked(job_id);
+    if (!j) {
+        pthread_mutex_unlock(&job_table->mut);
+        return -1;
+    }
+    if (j->ckpt_num > 0) {
+        long age = (long)(time(NULL) - j->ckpt_time);
+        if (age < 0) age = 0;
+        out->ckpt_num = j->ckpt_num;
+        out->size_bytes = j->ckpt_size;
+        out->age_sec = age;
+    } else {
+        out->ckpt_num = 0;
+        out->size_bytes = 0;
+        out->age_sec = 0;
+    }
+    pthread_mutex_unlock(&job_table->mut);
+    return 0;
 }
 
 static inline void job_add_subscriber_locked(Job *j, int client_id, ClientSock *cs) {
@@ -521,6 +566,8 @@ static inline int job_table_finish_job(int job_id, int worker_id, JobState final
     }
     j->state = final_state;
     j->exit_code = exit_code;
+    j->migrating = 0;
+    j->migrate_exclude_worker = -1;
     if (peak_ram > j->peak_ram) {
         j->peak_ram = peak_ram;
     }
