@@ -595,6 +595,21 @@ void* cache_miss_resend_thread(void* arg) {
     return NULL;
 }
 
+static int parse_port(const char *s, int *out) {
+    if (!s || *s == '\0') return -1;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val < 1 || val > 65535) {
+        return -1;
+    }
+    *out = (int)val;
+    return 0;
+}
+
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", prog);
     exit(EXIT_FAILURE);
@@ -606,8 +621,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "scheduler: invalid arguments\n");
         print_usage(argv[0]);
     }
-    if (parse_positive_int(argv[1], &port) < 0 || port > 65535) {
-        fprintf(stderr, "scheduler: invalid port '%s'\n", argv[1]);
+    if (parse_port(argv[1], &port) < 0) {
+        fprintf(stderr, "scheduler: invalid TCP port '%s' (must be 1..65535)\n", argv[1]);
         print_usage(argv[0]);
     }
     if (!strcmp(argv[2], "FIFO")) {
@@ -623,8 +638,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "scheduler: unknown flag '%s'\n", argv[3]);
             print_usage(argv[0]);
         }
-        if (parse_positive_int(argv[4], &disc_port) < 0 || disc_port > 65535) {
-            fprintf(stderr, "scheduler: invalid discovery port '%s'\n", argv[4]);
+        if (parse_port(argv[4], &disc_port) < 0) {
+            fprintf(stderr, "scheduler: invalid discovery port '%s' (must be 1..65535)\n", argv[4]);
             print_usage(argv[0]);
         }
     }
