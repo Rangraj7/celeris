@@ -17,9 +17,10 @@
 #include "./client_vector.h"
 #include "./job_table.h"
 #include "./job_queue.h"
+#include "./cron_table.h"
 
 // lock order: {queue->mut | cs->mut | ws->mut} -> job_table->mut -> worker_vec_mut -> {cs->ref_mut | ws->ref_mut}
-// client_vec_mut and sched_mut are never held together with the above (client_vec_mut -> cs->ref_mut only)
+// client_vec_mut, sched_mut, and cron_table->mut are never held together with the above (client_vec_mut -> cs->ref_mut only)
 
 #define HEARTBEAT_INTERVAL_SEC 2.0
 #define HEARTBEAT_GRACE_SEC    0.5
@@ -32,11 +33,12 @@ int port;
 int algo; // 0 = fifo, 1 = priority
 int disc_sock;
 int sock;
-pthread_t disc_thr, sched_thr, hb_thr;
+pthread_t disc_thr, sched_thr, hb_thr, cron_thr;
 WorkerVector *worker_vec;
 ClientVector *client_vec;
 JobTable *job_table = NULL;
 JobQueue *queue = NULL;
+CronTable *cron_table = NULL;
 pthread_mutex_t worker_vec_mut, client_vec_mut, sched_mut;
 pthread_cond_t sched_cond;
 
@@ -115,6 +117,7 @@ void* handle_worker(void* arg);
 void* handle_client(void* arg);
 void* scheduler_thread(void* arg);
 void* heartbeat_thread(void* arg);
+void* cron_thread(void* arg);
 void wakeup_scheduler(void);
 void run_schedule_pass(void);
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
@@ -124,6 +127,8 @@ void send_log_end_to_subs(ClientSock **subs, size_t count, int job_id, JobState 
 int handle_follow_request(ClientSock *cs, int client_id, const char *user, int job_id);
 void release_worker_resources(int worker_id, JobDispatch job);
 void check_worker_heartbeats(void);
+void check_cron_jobs(void);
+void inject_cron_job(int template_id, const Job *tmpl);
 void rescue_worker_jobs(int worker_id);
 void notify_users_on_worker(int worker_id, const char *fmt, ...);
 void resolve_dependents_on_complete(int completed_job_id);
@@ -479,6 +484,32 @@ void cascade_cancel_dependents(int failed_job_id) {
     free(cancelled);
 }
 
+void inject_cron_job(int template_id, const Job *tmpl) {
+    Job job = *tmpl;
+    job.state = QUEUED;
+    job.queued_at = time(NULL);
+    int job_id = -1;
+    if (submit_queued_job(&job, &job_id) == 0) {
+        int run_num = cron_table_inc_runs(template_id);
+        log_line("SCHEDULER", "Cron %d injected Job %d (run #%d)", template_id, job_id, run_num);
+        send_to_user(job.user, "EVENT Cron %d injected Job %d (run #%d).",
+                     template_id, job_id, run_num);
+        wakeup_scheduler();
+    } else {
+        log_line("SCHEDULER", "Cron %d failed to inject job (QUEUE_FULL)", template_id);
+    }
+}
+
+void check_cron_jobs(void) {
+    DueCron *due = NULL;
+    size_t count = 0;
+    cron_table_collect_due(monotonic_now(), &due, &count);
+    for (size_t i = 0; i < count; i++) {
+        inject_cron_job(due[i].id, &due[i].tmpl);
+    }
+    free(due);
+}
+
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc != 3 && argc != 5) {
@@ -501,6 +532,7 @@ int main(int argc, char** argv) {
     client_vec = new_client_vector();
     init_job_table();
     init_queue();
+    init_cron_table();
     pthread_mutex_init(&worker_vec_mut, NULL);
     pthread_mutex_init(&client_vec_mut, NULL);
     pthread_mutex_init(&sched_mut, NULL);
@@ -508,9 +540,11 @@ int main(int argc, char** argv) {
     pthread_create(&disc_thr, NULL, discovery_thread, NULL);
     pthread_create(&sched_thr, NULL, scheduler_thread, NULL);
     pthread_create(&hb_thr, NULL, heartbeat_thread, NULL);
+    pthread_create(&cron_thr, NULL, cron_thread, NULL);
     pthread_detach(disc_thr);
     pthread_detach(sched_thr);
     pthread_detach(hb_thr);
+    pthread_detach(cron_thr);
     log_line("SCHEDULER", "Started on port %d. Algorithm: %s", port, algo == 0 ? "FIFO" : "PRIORITY");
     log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", disc_port);
     log_line("SCHEDULER", "Listening for incoming connections...");
@@ -924,12 +958,16 @@ void* handle_client(void* arg) {
                 continue;
             }
             if (req.has_every) {
+                int tid = cron_table_add(&req.job, req.every_sec,
+                                         monotonic_now() + (double)req.every_sec);
                 pthread_mutex_lock(&cs->mut);
-                if (cs->closed || cs->fd < 0 ||
-                    send_msg(cs->fd, "ERROR Cron jobs (-every) not yet implemented") < 0) {
+                if (cs->closed || cs->fd < 0 || send_msg(cs->fd, "CRON %d", tid) < 0) {
                     err = 1;
                 }
                 pthread_mutex_unlock(&cs->mut);
+                log_line("SCHEDULER", "Cron %d REGISTERED by %s (every %ds, %s)",
+                         tid, user, req.every_sec, req.job.bin);
+                inject_cron_job(tid, &req.job);
                 if (err) break;
                 continue;
             }
@@ -988,6 +1026,57 @@ void* handle_client(void* arg) {
                 wakeup_scheduler();
             } else {
                 log_line("SCHEDULER", "Job submission by %s rejected (QUEUE_FULL)", user);
+            }
+            if (err) break;
+        } else if (tok != NULL && !strcmp(tok, "CRONS")) {
+            CronSnapshot *snap = NULL;
+            size_t count = 0;
+            cron_table_snapshot_active(&snap, &count);
+            int err = 0;
+            pthread_mutex_lock(&cs->mut);
+            if (cs->closed || cs->fd < 0) {
+                err = 1;
+            } else if (send_msg(cs->fd, "CRONS %zu", count) < 0) {
+                err = 1;
+            } else {
+                for (size_t i = 0; i < count; i++) {
+                    if (send_msg(cs->fd, "%d %d %d %s %s",
+                                 snap[i].id, snap[i].interval, snap[i].runs,
+                                 snap[i].user, snap[i].bin) < 0) {
+                        err = 1;
+                        break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&cs->mut);
+            free(snap);
+            if (err) break;
+        } else if (tok != NULL && !strcmp(tok, "CANCEL_CRON")) {
+            int tid = 0;
+            int err = 0;
+            if (sscanf(buf, "CANCEL_CRON %d", &tid) == 1) {
+                int res = cron_table_cancel(tid);
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0) {
+                    err = 1;
+                } else if (res == 0) {
+                    if (send_msg(cs->fd, "CRON_CANCELLED %d", tid) < 0) err = 1;
+                } else if (res == -2) {
+                    if (send_msg(cs->fd, "ERROR Cron %d already cancelled", tid) < 0) err = 1;
+                } else {
+                    if (send_msg(cs->fd, "ERROR Cron %d not found", tid) < 0) err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
+                if (res == 0) {
+                    log_line("SCHEDULER", "Cron %d CANCELLED (requested by %s)", tid, user);
+                }
+            } else {
+                pthread_mutex_lock(&cs->mut);
+                if (cs->closed || cs->fd < 0 ||
+                    send_msg(cs->fd, "ERROR Invalid cron template ID") < 0) {
+                    err = 1;
+                }
+                pthread_mutex_unlock(&cs->mut);
             }
             if (err) break;
         } else if (tok != NULL && !strcmp(tok, "NODES")) {
@@ -1305,6 +1394,16 @@ void* heartbeat_thread(void* arg) {
     while (1) {
         nanosleep(&ts, NULL);
         check_worker_heartbeats();
+    }
+    return NULL;
+}
+
+void* cron_thread(void* arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000000L };
+    while (1) {
+        nanosleep(&ts, NULL);
+        check_cron_jobs();
     }
     return NULL;
 }
