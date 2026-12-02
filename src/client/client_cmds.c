@@ -371,6 +371,47 @@ static void _handle_status(ClientContext *ctx, int argc, char **argv) {
     _print_status_reply(reply);
 }
 
+static void _handle_ckpt_status(ClientContext *ctx, int argc, char **argv) {
+    int job_id = 0;
+    if (argc != 2 || _parse_int_range(argv[1], 1, INT_MAX, &job_id) != 0) {
+        printf("Usage: ckpt-status <job_id>\n");
+        fflush(stdout);
+        return;
+    }
+
+    char wire[64];
+    snprintf(wire, sizeof(wire), "CKPT_STATUS %d", job_id);
+    if (_send_and_wait_reply(ctx, wire) != 0) {
+        printf("[Client] Connection lost while querying checkpoint status.\n");
+        fflush(stdout);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->proto_mut);
+    char reply[sizeof(ctx->reply_line)];
+    snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
+    pthread_mutex_unlock(&ctx->proto_mut);
+
+    if (strncmp(reply, "ERROR ", 6) == 0) {
+        printf("[Client] %s\n", reply + 6);
+        fflush(stdout);
+        return;
+    }
+
+    int resp_jid = 0;
+    long ckpt_num = 0;
+    long long size_bytes = 0;
+    double age_sec = 0.0;
+    if (sscanf(reply, "CKPT_STATUS %d %ld %lld %lf",
+               &resp_jid, &ckpt_num, &size_bytes, &age_sec) == 4) {
+        printf("[Job %d] Checkpoint #%ld: %lld bytes (age: %.2fs)\n",
+               resp_jid, ckpt_num, size_bytes, age_sec);
+    } else {
+        printf("[Client] %s\n", reply);
+    }
+    fflush(stdout);
+}
+
 static int _fetch_logs_once(ClientContext *ctx, int job_id, bool *out_is_error,
                             char *out_err_msg, size_t err_cap,
                             char **out_data, size_t *out_len) {
@@ -425,6 +466,7 @@ static void _follow_logs_stream(ClientContext *ctx, int job_id) {
         pthread_mutex_unlock(&ctx->proto_mut);
         client__follow_end(ctx);
         g_follow_active = 0;
+        g_follow_interrupted = 0;
         printf("[Client] Connection lost while following logs.\n");
         fflush(stdout);
         return;
@@ -441,6 +483,7 @@ static void _follow_logs_stream(ClientContext *ctx, int job_id) {
         pthread_mutex_unlock(&ctx->proto_mut);
         client__follow_end(ctx);
         g_follow_active = 0;
+        g_follow_interrupted = 0;
         printf("[Client] Connection lost while following logs.\n");
         fflush(stdout);
         return;
@@ -459,6 +502,7 @@ static void _follow_logs_stream(ClientContext *ctx, int job_id) {
     if (lost) {
         client__follow_end(ctx);
         g_follow_active = 0;
+        g_follow_interrupted = 0;
         printf("\n[Client] Connection lost while following logs.\n");
         fflush(stdout);
         return;
@@ -467,11 +511,13 @@ static void _follow_logs_stream(ClientContext *ctx, int job_id) {
     if (strncmp(initial_reply, "ERROR ", 6) == 0) {
         client__follow_end(ctx);
         g_follow_active = 0;
+        g_follow_interrupted = 0;
         printf("[Client] %s\n", initial_reply + 6);
         fflush(stdout);
         return;
     }
 
+    bool sent_unfollow = false;
     while (g_running && !g_follow_interrupted) {
         bool interrupted = false;
         ClientStreamItem *item = client__follow_pop(ctx, &interrupted);
@@ -511,14 +557,15 @@ static void _follow_logs_stream(ClientContext *ctx, int job_id) {
     bool was_interrupted = (g_follow_interrupted != 0);
     client__follow_end(ctx);
     g_follow_active = 0;
+    g_follow_interrupted = 0;
 
-    if (was_interrupted && g_running) {
+    if (was_interrupted && g_running && !sent_unfollow) {
+        sent_unfollow = true;
         char unfollow_wire[64];
         snprintf(unfollow_wire, sizeof(unfollow_wire), "UNFOLLOW %d", job_id);
         _send_wire_line(ctx, unfollow_wire);
         printf("\n[Client] Stopped following logs for Job %d.\n", job_id);
         fflush(stdout);
-        g_follow_interrupted = 0;
     }
 }
 
@@ -719,6 +766,8 @@ int client__handle_command_line(ClientContext *ctx, char *line) {
         _handle_submit(ctx, argc, argv);
     } else if (strcmp(argv[0], "status") == 0) {
         _handle_status(ctx, argc, argv);
+    } else if (strcmp(argv[0], "ckpt-status") == 0) {
+        _handle_ckpt_status(ctx, argc, argv);
     } else if (strcmp(argv[0], "logs") == 0) {
         _handle_logs(ctx, argc, argv);
     } else if (strcmp(argv[0], "cancel") == 0) {
@@ -730,7 +779,7 @@ int client__handle_command_line(ClientContext *ctx, char *line) {
     } else if (strcmp(argv[0], "cancel-cron") == 0) {
         _handle_cancel_cron(ctx, argc, argv);
     } else {
-        printf("Unknown command '%s'. Available commands: nodes, submit, status, logs, cancel, migrate, crons, cancel-cron\n",
+        printf("Unknown command '%s'. Available commands: nodes, submit, status, ckpt-status, logs, cancel, migrate, crons, cancel-cron\n",
                argv[0]);
         fflush(stdout);
     }

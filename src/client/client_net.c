@@ -164,6 +164,7 @@ static void _reset_reply_state_locked(ClientContext *ctx) {
     ctx->reply_line[0] = '\0';
 }
 
+/* Lock hierarchy: proto_mut -> follow_mut. Never lock proto_mut while holding follow_mut. */
 static void _mark_disconnect_locked(ClientContext *ctx) {
     ctx->connected = false;
     ctx->reply_failed = true;
@@ -451,6 +452,8 @@ int client__discover_scheduler(const ClientContext *ctx, char *out_ip, size_t ip
 }
 
 int client__connect_and_login(ClientContext *ctx, const char *ip, int port) {
+    client__follow_end(ctx);
+
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         log_line("CLIENT", "Failed to create TCP socket: %s", strerror(errno));
@@ -543,6 +546,9 @@ void client__close_connection(ClientContext *ctx) {
 
     pthread_mutex_lock(&ctx->proto_mut);
     ctx->connected = false;
+    ctx->awaiting_reply = false;
+    ctx->has_reply = false;
+    ctx->reply_failed = false;
     free(ctx->logs_data);
     ctx->logs_data = NULL;
     ctx->logs_nbytes = 0;
