@@ -306,7 +306,11 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
 
     struct rlimit cpu = {(rlim_t)job->time_limit_sec, (rlim_t)job->time_limit_sec + 1};
     rlim_t bytes = (rlim_t)job->ram_mb * 1024 * 1024;
-    struct rlimit ram = {bytes, bytes};
+    //The monitor checks actual resident RAM usage.
+    //Virtual memory also includes mappings and reserved address space.
+    rlim_t address_limit = bytes * 2 + (rlim_t)64 * 1024 * 1024;
+    struct rlimit ram = {address_limit, address_limit};
+
     struct rlimit processes = {JOB_NPROC_LIMIT, JOB_NPROC_LIMIT};
     struct rlimit core_files = {0, 0};
 

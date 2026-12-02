@@ -128,12 +128,13 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
         snprintf(reason, capacity, "Cancelled by scheduler");
         return;
     }
-    if (job->timed_out || (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)) {
-        snprintf(reason, capacity, "Wall-clock timeout exceeded (%ds limit)", job->time_limit_sec);
+        if (job->ram_exceeded) {
+        snprintf(reason, capacity, "Memory limit exceeded (%dMB limit)", job->ram_mb);
         return;
     }
-    if (job->ram_exceeded) {
-        snprintf(reason, capacity, "Memory limit exceeded (%dMB limit)", job->ram_mb);
+
+    if (job->timed_out || (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)) {
+        snprintf(reason, capacity, "Wall-clock timeout exceeded (%ds limit)", job->time_limit_sec);
         return;
     }
 
@@ -251,24 +252,20 @@ void *monitor_jobs_loop(void *arg) {
                 job->cpu_time = cpu_time;
 
                 if (job->migrating) {
-                    //The program has had two seconds to save state and exit.
+                    //Give the program two seconds to save state and exit.
                     if (now>=job->migration_deadline) {
                         kill(-job->pid,SIGKILL);
                     }
                 } else {
-                    if (!job->timed_out && now-job->start_time>=job->time_limit_sec) {
-                        job->timed_out=true;
-                        kill(-job->pid,SIGKILL);
-                    }
-
-#ifdef __APPLE__
+                    //sample_job_usage returns RSS in bytes on both platforms.
                     if (!job->ram_exceeded && rss>(unsigned long long)job->ram_mb*1048576ULL) {
                         job->ram_exceeded=true;
                         kill(-job->pid,SIGKILL);
+                    } else if (!job->ram_exceeded && !job->timed_out && now-job->start_time>=job->time_limit_sec) {
+                        job->timed_out=true;
+                        kill(-job->pid,SIGKILL);
                     }
-#endif
                 }
-
                 pthread_mutex_unlock(&ctx->jobs_lock);
 
                 if (now - job->last_output >= 0.5) {
@@ -294,6 +291,11 @@ void *monitor_jobs_loop(void *arg) {
 
             if (peak > job->peak_ram) {
                 job->peak_ram = peak;
+            }
+
+            //Catch a short-lived job that exceeded RAM between monitor checks.
+            if (!cancelled && !preempted && !migrating && job->peak_ram>job->ram_mb) {
+                job->ram_exceeded=true;
             }
 
             //Migration requires confirmation that the final checkpoint was sent.
