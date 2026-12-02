@@ -595,20 +595,37 @@ void* cache_miss_resend_thread(void* arg) {
     return NULL;
 }
 
+static void print_usage(const char *prog) {
+    fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", prog);
+    exit(EXIT_FAILURE);
+}
+
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc != 3 && argc != 5) {
-        error("scheduler: invalid arguments");
+        fprintf(stderr, "scheduler: invalid arguments\n");
+        print_usage(argv[0]);
     }
-    sscanf(argv[1], "%d", &port);
-    if (!strcmp(argv[2], "FIFO")) algo = 0;
-    else if (!strcmp(argv[2], "PRIORITY")) algo = 1;
-    else error("scheduler: invalid scheduling algorithm");
+    if (parse_positive_int(argv[1], &port) < 0 || port > 65535) {
+        fprintf(stderr, "scheduler: invalid port '%s'\n", argv[1]);
+        print_usage(argv[0]);
+    }
+    if (!strcmp(argv[2], "FIFO")) {
+        algo = 0;
+    } else if (!strcmp(argv[2], "PRIORITY")) {
+        algo = 1;
+    } else {
+        fprintf(stderr, "scheduler: invalid scheduling algorithm '%s' (expected FIFO or PRIORITY)\n", argv[2]);
+        print_usage(argv[0]);
+    }
     if (argc == 5) {
-        if (!strcmp(argv[3], "-discovery-port")) {
-            sscanf(argv[4], "%d", &disc_port);
-        } else {
-            error("scheduler: invalid arguments");
+        if (strcmp(argv[3], "-discovery-port") != 0) {
+            fprintf(stderr, "scheduler: unknown flag '%s'\n", argv[3]);
+            print_usage(argv[0]);
+        }
+        if (parse_positive_int(argv[4], &disc_port) < 0 || disc_port > 65535) {
+            fprintf(stderr, "scheduler: invalid discovery port '%s'\n", argv[4]);
+            print_usage(argv[0]);
         }
     }
     disc_sock = get_discovery_socket(disc_port);
