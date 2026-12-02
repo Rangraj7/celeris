@@ -81,11 +81,18 @@ typedef struct {
 } SchedCandidate;
 
 typedef struct {
+    int job_id;
+    char user[256];
+} PreemptedVictim;
+
+typedef struct {
     WorkerSock *ws;
     int worker_id;
     JobDispatch dispatch;
     int eff_prio;
     char reason[256];
+    PreemptedVictim *victims;
+    size_t victim_count;
 } PendingDispatch;
 
 typedef struct {
@@ -120,12 +127,14 @@ void* heartbeat_thread(void* arg);
 void* cron_thread(void* arg);
 void wakeup_scheduler(void);
 void run_schedule_pass(void);
-void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job);
+void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
+                        const PreemptedVictim *victims, size_t victim_count);
 void send_to_user(const char *user, const char *fmt, ...);
 void send_log_chunk_to_subs(ClientSock **subs, size_t count, int job_id, const char *data, size_t len);
 void send_log_end_to_subs(ClientSock **subs, size_t count, int job_id, JobState state);
 int handle_follow_request(ClientSock *cs, int client_id, const char *user, int job_id);
 void release_worker_resources(int worker_id, JobDispatch job);
+void release_preemption_holds(int holder_job_id);
 void check_worker_heartbeats(void);
 void check_cron_jobs(void);
 void inject_cron_job(int template_id, const Job *tmpl);
@@ -215,6 +224,27 @@ static int parse_submit_request(const char *buf, const char *user,
     req->job.preemptible = req->preemptible;
     req->job.is_path_cmd = (strchr(req->job.bin, '/') == NULL) ? 1 : 0;
     return 0;
+}
+
+static int release_preemption_holds_locked(int holder_job_id) {
+    int released = 0;
+    for (size_t i = 0; i < job_table->size; i++) {
+        Job *j = job_table->entries[i];
+        if (j->held_by_job_id == holder_job_id) {
+            j->held_by_job_id = 0;
+            released++;
+        }
+    }
+    return released;
+}
+
+void release_preemption_holds(int holder_job_id) {
+    pthread_mutex_lock(&job_table->mut);
+    int released = release_preemption_holds_locked(holder_job_id);
+    pthread_mutex_unlock(&job_table->mut);
+    if (released > 0) {
+        wakeup_scheduler();
+    }
 }
 
 static void dep_list_add_unique(int **deps, size_t *count, size_t *cap, int id) {
@@ -800,6 +830,7 @@ void* handle_worker(void* arg) {
                 if (job_table_finish_job(job_id, worker_id, COMPLETED, 0, NULL, peak_ram,
                                          &info, &defer, &subs, &sub_count) == 0) {
                     release_worker_resources(worker_id, info);
+                    release_preemption_holds(job_id);
                     log_line("SCHEDULER", "Job %d RUNNING -> COMPLETED (Worker %d)", job_id, worker_id);
                     send_log_end_to_subs(subs, sub_count, job_id, COMPLETED);
                     if (!defer) {
@@ -823,6 +854,7 @@ void* handle_worker(void* arg) {
                 if (job_table_finish_job(job_id, worker_id, FAILED, exit_code, reason, peak_ram,
                                          &info, &defer, &subs, &sub_count) == 0) {
                     release_worker_resources(worker_id, info);
+                    release_preemption_holds(job_id);
                     log_line("SCHEDULER", "Job %d RUNNING -> FAILED (Worker %d, %s)", job_id, worker_id, reason);
                     send_log_end_to_subs(subs, sub_count, job_id, FAILED);
                     if (!defer) {
@@ -1190,6 +1222,7 @@ void* handle_client(void* arg) {
                 char owner[256] = {0};
                 int cancelled = 0;
                 int found = 0;
+                int released_holds = 0;
                 pthread_mutex_lock(&queue->mut);
                 pthread_mutex_lock(&job_table->mut);
                 Job *job = job_table_get_locked(job_id);
@@ -1201,21 +1234,26 @@ void* handle_client(void* arg) {
                         remove_job_id_locked(job_id);
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job->held_by_job_id = 0;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
+                        released_holds = release_preemption_holds_locked(job_id);
                         cancelled = 1;
                     } else if (job->state == WAITING) {
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job->held_by_job_id = 0;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
                         cancelled = 1;
                     } else if (job->state == RUNNING) {
                         target_worker_id = job->worker_id;
                         job->state = CANCELLED;
                         job->worker_id = -1;
+                        job->held_by_job_id = 0;
                         job->cur_ram = 0;
                         job->running_notified = 0;
                         job->pending_finish = 0;
                         job_detach_subscribers_locked(job, &log_subs, &log_sub_count);
+                        released_holds = release_preemption_holds_locked(job_id);
                         cancelled = 1;
                         pthread_mutex_lock(&worker_vec_mut);
                         for (size_t i = 0; i < worker_vec->size; i++) {
@@ -1273,7 +1311,7 @@ void* handle_client(void* arg) {
                                      job_id, old_str, user);
                     }
                     cascade_cancel_dependents(job_id);
-                    if (old_state == RUNNING) {
+                    if (old_state == RUNNING || released_holds > 0) {
                         wakeup_scheduler();
                     }
                 } else {
@@ -1465,6 +1503,9 @@ void rescue_worker_jobs(int worker_id) {
             j->cur_ram = 0;
             j->running_notified = 0;
             j->pending_finish = 0;
+            if (release_preemption_holds_locked(j->job_id) > 0) {
+                requeued_any = 1;
+            }
             RescuedJob *r = &rescued[rescued_count++];
             r->job_id = j->job_id;
             r->attempts = j->attempts;
@@ -1591,6 +1632,15 @@ static int cmp_cand_prio(const void *pa, const void *pb) {
         return (a->eff_prio > b->eff_prio) - (a->eff_prio < b->eff_prio);
     }
     return (a->job_id > b->job_id) - (a->job_id < b->job_id);
+}
+
+static int cmp_victim_desc(const void *pa, const void *pb) {
+    const Job *a = *(const Job *const *)pa;
+    const Job *b = *(const Job *const *)pb;
+    if (a->prio != b->prio) {
+        return (b->prio > a->prio) - (b->prio < a->prio);
+    }
+    return (b->job_id > a->job_id) - (b->job_id < a->job_id);
 }
 
 static int choose_worker(const Worker *a, const Worker *b, const Job *job) {
@@ -1724,6 +1774,141 @@ static int find_best_worker_locked(const Job *job, const Worker **out_second) {
     return chosen_ind;
 }
 
+static int try_worker_preemption_locked(const Worker *w, const Job *job,
+                                        Job ***out_victims, size_t *out_count) {
+    if (w->state != ALIVE || w->sock == NULL) return 0;
+    if (w->cores < job->cores || w->ram < job->ram || w->gpu < job->gpu) return 0;
+
+    int avail_cores = w->free_cores;
+    int avail_ram = w->free_ram;
+    int avail_gpu = w->free_gpu;
+
+    Job **pool = NULL;
+    size_t pool_count = 0;
+    size_t pool_cap = 0;
+    int max_cores = avail_cores;
+    int max_ram = avail_ram;
+    int max_gpu = avail_gpu;
+
+    for (size_t i = 0; i < job_table->size; i++) {
+        Job *j = job_table->entries[i];
+        if (j->state != RUNNING || j->worker_id != w->id || !j->preemptible || j->migrating) continue;
+        if (pool_count == pool_cap) {
+            size_t new_cap = (pool_cap == 0) ? 8 : (pool_cap * 2);
+            Job **tmp = (Job **)realloc(pool, new_cap * sizeof(Job *));
+            if (!tmp) {
+                free(pool);
+                error("scheduler: realloc error");
+            }
+            pool = tmp;
+            pool_cap = new_cap;
+        }
+        pool[pool_count++] = j;
+        max_cores += j->cores;
+        max_ram += j->ram;
+        max_gpu += j->gpu;
+    }
+
+    if (pool_count == 0 || max_cores < job->cores || max_ram < job->ram || max_gpu < job->gpu) {
+        free(pool);
+        return 0;
+    }
+
+    if (pool_count > 1) {
+        qsort(pool, pool_count, sizeof(Job *), cmp_victim_desc);
+    }
+
+    Job **picked = (Job **)malloc(pool_count * sizeof(Job *));
+    if (!picked) {
+        free(pool);
+        error("scheduler: malloc error");
+    }
+    size_t picked_count = 0;
+
+    for (size_t i = 0; i < pool_count; i++) {
+        if (avail_cores >= job->cores && avail_ram >= job->ram && avail_gpu >= job->gpu) break;
+        Job *v = pool[i];
+        int helps = (avail_cores < job->cores && v->cores > 0) ||
+                    (avail_ram < job->ram && v->ram > 0) ||
+                    (avail_gpu < job->gpu && v->gpu > 0);
+        if (!helps) continue;
+        picked[picked_count++] = v;
+        avail_cores += v->cores;
+        avail_ram += v->ram;
+        avail_gpu += v->gpu;
+    }
+    free(pool);
+
+    if (avail_cores < job->cores || avail_ram < job->ram || avail_gpu < job->gpu || picked_count == 0) {
+        free(picked);
+        return 0;
+    }
+
+    if (out_victims && out_count) {
+        *out_victims = picked;
+        *out_count = picked_count;
+    } else {
+        if (out_count) *out_count = picked_count;
+        free(picked);
+    }
+    return 1;
+}
+
+static int find_preemption_plan_locked(const Job *job, Job ***out_victims, size_t *out_count) {
+    *out_victims = NULL;
+    *out_count = 0;
+
+    int exclude_id = job->migrate_exclude_worker;
+    int has_non_excluded = 0;
+    if (exclude_id != -1) {
+        for (size_t i = 0; i < worker_vec->size; i++) {
+            const Worker *w = &worker_vec->workers[i];
+            if (w->id == exclude_id) continue;
+            if (try_worker_preemption_locked(w, job, NULL, NULL)) {
+                has_non_excluded = 1;
+                break;
+            }
+        }
+    }
+
+    int best_ind = -1;
+    Job **best_victims = NULL;
+    size_t best_count = 0;
+
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        const Worker *w = &worker_vec->workers[i];
+        if (has_non_excluded && w->id == exclude_id) continue;
+        Job **victims = NULL;
+        size_t vcount = 0;
+        if (!try_worker_preemption_locked(w, job, &victims, &vcount)) continue;
+
+        int better = 0;
+        if (best_ind == -1) {
+            better = 1;
+        } else if (vcount < best_count) {
+            better = 1;
+        } else if (vcount == best_count &&
+                   choose_worker(w, &worker_vec->workers[best_ind], job) == 0) {
+            better = 1;
+        }
+
+        if (better) {
+            free(best_victims);
+            best_ind = (int)i;
+            best_victims = victims;
+            best_count = vcount;
+        } else {
+            free(victims);
+        }
+    }
+
+    if (best_ind != -1) {
+        *out_victims = best_victims;
+        *out_count = best_count;
+    }
+    return best_ind;
+}
+
 void run_schedule_pass(void) {
     pthread_mutex_lock(&queue->mut);
     if (queue->size == 0) {
@@ -1791,7 +1976,15 @@ void run_schedule_pass(void) {
 
         const Worker *second = NULL;
         int worker_ind = find_best_worker_locked(job, &second);
+        Job **victims = NULL;
+        size_t victim_count = 0;
+
+        if (worker_ind == -1 && cands[i].eff_prio == 1) {
+            worker_ind = find_preemption_plan_locked(job, &victims, &victim_count);
+        }
+
         if (worker_ind == -1) {
+            free(victims);
             if (algo == 0) {
                 break;
             }
@@ -1800,7 +1993,43 @@ void run_schedule_pass(void) {
 
         Worker *w = &worker_vec->workers[worker_ind];
         PendingDispatch *pd = &dispatches[dispatch_count++];
-        format_worker_choice_reason(w, second, job, pd->reason, sizeof(pd->reason));
+        memset(pd, 0, sizeof(*pd));
+
+        if (victim_count > 0) {
+            pd->victims = (PreemptedVictim *)malloc(victim_count * sizeof(PreemptedVictim));
+            if (!pd->victims) {
+                free(victims);
+                error("scheduler: malloc error");
+            }
+            pd->victim_count = victim_count;
+            for (size_t v = 0; v < victim_count; v++) {
+                Job *vj = victims[v];
+                pd->victims[v].job_id = vj->job_id;
+                snprintf(pd->victims[v].user, sizeof(pd->victims[v].user), "%s", vj->user);
+
+                w->free_cores += vj->cores;
+                w->free_ram += vj->ram;
+                w->free_gpu += vj->gpu;
+                w->jobs--;
+
+                vj->state = QUEUED;
+                vj->worker_id = -1;
+                if (vj->attempts > 0) vj->attempts--;
+                vj->queued_at = now;
+                vj->running_notified = 0;
+                vj->pending_finish = 0;
+                vj->cur_ram = 0;
+                vj->peak_ram = 0;
+                vj->page_faults = 0;
+                vj->cpu_time = 0.0;
+                vj->held_by_job_id = job->job_id;
+                requeue_job_id_locked(vj->job_id);
+            }
+            snprintf(pd->reason, sizeof(pd->reason), "preempted %zu job(s)", victim_count);
+            free(victims);
+        } else {
+            format_worker_choice_reason(w, second, job, pd->reason, sizeof(pd->reason));
+        }
 
         w->free_cores -= job->cores;
         w->free_ram -= job->ram;
@@ -1848,6 +2077,10 @@ void run_schedule_pass(void) {
 
     for (size_t k = 0; k < dispatch_count; k++) {
         PendingDispatch *pd = &dispatches[k];
+        for (size_t v = 0; v < pd->victim_count; v++) {
+            log_line("SCHEDULER", "Job %d RUNNING -> QUEUED (preempted on Worker %d by Job %d)",
+                     pd->victims[v].job_id, pd->worker_id, pd->dispatch.job_id);
+        }
         if (algo == 0) {
             log_line("SCHEDULER", "Job %d -> Worker %d (FIFO, %s)",
                      pd->dispatch.job_id, pd->worker_id, pd->reason);
@@ -1857,7 +2090,8 @@ void run_schedule_pass(void) {
         }
         log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)",
                  pd->dispatch.job_id, pd->worker_id);
-        send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch);
+        send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch, pd->victims, pd->victim_count);
+        free(pd->victims);
     }
     free(dispatches);
 
@@ -1896,7 +2130,8 @@ void worker_send_failure(int worker_id, JobDispatch job) {
     }
 }
 
-void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
+void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
+                        const PreemptedVictim *victims, size_t victim_count) {
     FILE* fp = NULL;
     size_t file_size = 0;
     struct stat st;
@@ -1909,54 +2144,76 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job) {
     int failed = 0;
     int aborted = 0;
     pthread_mutex_lock(&ws->mut);
-    if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
-        aborted = 1;
-    } else if (ws->closed || ws->fd < 0) {
+    if (ws->closed || ws->fd < 0) {
         failed = 1;
-    } else if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s %zu",
-                        job.job_id, job.bin, job.cores, job.ram,
-                        job.time, job.gpu, job.user, file_size) < 0) {
-        shutdown(ws->fd, SHUT_RDWR);
-        failed = 1;
-    } else if (fp != NULL && file_size > 0) {
-        char chunk[MSG_MAX_LEN];
-        size_t rem = file_size;
-        while (rem > 0) {
-            size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
-            size_t got = fread(chunk, 1, to_read, fp);
-            if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
+    } else {
+        for (size_t v = 0; v < victim_count; v++) {
+            if (send_msg(ws->fd, "PREEMPT %d", victims[v].job_id) < 0) {
                 shutdown(ws->fd, SHUT_RDWR);
                 failed = 1;
                 break;
             }
-            rem -= got;
+        }
+        if (!failed) {
+            if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
+                aborted = 1;
+            } else if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s %zu",
+                                job.job_id, job.bin, job.cores, job.ram,
+                                job.time, job.gpu, job.user, file_size) < 0) {
+                shutdown(ws->fd, SHUT_RDWR);
+                failed = 1;
+            } else if (fp != NULL && file_size > 0) {
+                char chunk[MSG_MAX_LEN];
+                size_t rem = file_size;
+                while (rem > 0) {
+                    size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
+                    size_t got = fread(chunk, 1, to_read, fp);
+                    if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
+                        shutdown(ws->fd, SHUT_RDWR);
+                        failed = 1;
+                        break;
+                    }
+                    rem -= got;
+                }
+            }
         }
     }
     pthread_mutex_unlock(&ws->mut);
     if (fp) fclose(fp);
     worker_sock_release(ws);
+
+    for (size_t v = 0; v < victim_count; v++) {
+        send_to_user(victims[v].user, "EVENT Job %d preempted on Worker %d and moved back to QUEUED.",
+                     victims[v].job_id, worker_id);
+    }
+
     if (aborted) {
+        release_preemption_holds(job.job_id);
         job_dispatch_free(&job);
         return;
     }
     if (failed) {
         worker_send_failure(worker_id, job);
-    } else if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
-        if (job.attempt > 1) {
-            send_to_user(job.user, "EVENT Job %d (attempt %d) RUNNING on Worker %d.",
-                         job.job_id, job.attempt, worker_id);
-        } else {
-            send_to_user(job.user, "EVENT Job %d RUNNING on Worker %d.",
-                         job.job_id, worker_id);
-        }
-        JobState final_state;
-        char reason[256];
-        if (job_table_mark_running_notified(job.job_id, worker_id, job.attempt,
-                                            &final_state, reason, sizeof(reason))) {
-            if (final_state == COMPLETED) {
-                send_to_user(job.user, "EVENT Job %d COMPLETED successfully.", job.job_id);
-            } else if (final_state == FAILED) {
-                send_to_user(job.user, "EVENT Job %d FAILED. Reason: %s", job.job_id, reason);
+        release_preemption_holds(job.job_id);
+    } else {
+        release_preemption_holds(job.job_id);
+        if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
+            if (job.attempt > 1) {
+                send_to_user(job.user, "EVENT Job %d (attempt %d) RUNNING on Worker %d.",
+                             job.job_id, job.attempt, worker_id);
+            } else {
+                send_to_user(job.user, "EVENT Job %d RUNNING on Worker %d.",
+                             job.job_id, worker_id);
+            }
+            JobState final_state;
+            char reason[256];
+            if (job_table_mark_running_notified(job.job_id, worker_id, job.attempt,
+                                                &final_state, reason, sizeof(reason))) {
+                if (final_state == COMPLETED) {
+                    send_to_user(job.user, "EVENT Job %d COMPLETED successfully.", job.job_id);
+                } else if (final_state == FAILED) {
+                    send_to_user(job.user, "EVENT Job %d FAILED. Reason: %s", job.job_id, reason);
+                }
             }
         }
     }
