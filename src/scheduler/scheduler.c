@@ -2604,9 +2604,9 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
             if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
                 aborted = 1;
             } else {
-                if (job.ckpt_data != NULL && job.ckpt_size > 0) {
+                if (job.has_ckpt) {
                     if (send_msg(ws->fd, "CHECKPOINT %d %zu", job.job_id, job.ckpt_size) < 0 ||
-                        send_bytes(ws->fd, job.ckpt_data, job.ckpt_size) < 0) {
+                        (job.ckpt_size > 0 && send_bytes(ws->fd, job.ckpt_data, job.ckpt_size) < 0)) {
                         shutdown(ws->fd, SHUT_RDWR);
                         failed = 1;
                     } else {

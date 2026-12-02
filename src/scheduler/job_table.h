@@ -74,6 +74,7 @@ typedef struct {
     int cores, ram, time, gpu;
     int attempt;
     char user[256];
+    int has_ckpt;
     char *ckpt_data;
     size_t ckpt_size;
 } JobDispatch;
@@ -147,17 +148,24 @@ static inline JobDispatch job_make_dispatch(const Job *job) {
     d.attempt = job->attempts;
     memcpy(d.user, job->user, sizeof(d.user));
     d.user[sizeof(d.user) - 1] = '\0';
+    d.has_ckpt = 0;
     d.ckpt_data = NULL;
     d.ckpt_size = 0;
     return d;
 }
 
 static inline void job_dispatch_copy_ckpt_locked(JobDispatch *d, const Job *job) {
-    if (!d || !job || !job->ckpt_data || job->ckpt_size == 0) return;
-    d->ckpt_data = (char *)malloc(job->ckpt_size);
-    if (!d->ckpt_data) error("scheduler: malloc error");
-    memcpy(d->ckpt_data, job->ckpt_data, job->ckpt_size);
-    d->ckpt_size = job->ckpt_size;
+    if (!d || !job || job->ckpt_num <= 0) return;
+    d->has_ckpt = 1;
+    if (job->ckpt_size > 0 && job->ckpt_data != NULL) {
+        d->ckpt_data = (char *)malloc(job->ckpt_size);
+        if (!d->ckpt_data) error("scheduler: malloc error");
+        memcpy(d->ckpt_data, job->ckpt_data, job->ckpt_size);
+        d->ckpt_size = job->ckpt_size;
+    } else {
+        d->ckpt_data = NULL;
+        d->ckpt_size = 0;
+    }
 }
 
 static inline void job_dispatch_free(JobDispatch *d) {
@@ -165,6 +173,7 @@ static inline void job_dispatch_free(JobDispatch *d) {
     free(d->ckpt_data);
     d->ckpt_data = NULL;
     d->ckpt_size = 0;
+    d->has_ckpt = 0;
 }
 
 static inline void job_set_deps_locked(Job *j, const int *deps, size_t count) {
