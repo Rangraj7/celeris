@@ -251,7 +251,7 @@ void *monitor_jobs_loop(void *arg) {
                 }
 #endif
                 if (now - job->last_output >= 0.5) {
-                    if (stream_job_output(ctx, job) != 0) {
+                    if (send_job_checkpoint(ctx, job) != 0 || stream_job_output(ctx, job) != 0) {
                         shutdown(ctx->sched_fd, SHUT_RDWR);
                         return NULL;
                     }
@@ -272,7 +272,7 @@ void *monitor_jobs_loop(void *arg) {
                 job->peak_ram = peak;
             }
             //Send the final output before reporting DONE or FAIL.
-            if (stream_job_output(ctx, job) != 0) {
+            if (send_job_checkpoint(ctx, job) != 0 || stream_job_output(ctx, job) != 0) {
                 shutdown(ctx->sched_fd, SHUT_RDWR);
                 return NULL;
             }

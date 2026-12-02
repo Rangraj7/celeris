@@ -374,13 +374,17 @@ int main(int argc, char **argv) {
                     drained = draining && !worker_jobs_pending(&ctx);
                     break;
                 }
-
-                                if(strncmp(message, "JOB ", 4)==0 || strncmp(message, "JOB_CACHED ", 11)==0){
-                    //An assignment already dispatched before DRAIN may still arrive.
-                    if (handle_job_message(&ctx, message) != 0) {
-                        log_line(tag, "Could not receive or start job.");
+                if(strncmp(message, "CHECKPOINT ", 11)==0){
+                    if (receive_job_checkpoint(&ctx,message)!=0) {
+                        log_line(tag,"Could not receive checkpoint.");
                         break;
                     }
+                }else if(strncmp(message, "JOB ", 4)==0 || strncmp(message, "JOB_CACHED ", 11)==0){
+                //An assignment already dispatched before DRAIN may still arrive.
+                if (handle_job_message(&ctx, message) != 0) {
+                    log_line(tag, "Could not receive or start job.");
+                    break;
+                }
                 }else if(strncmp(message, "CANCEL ", 7)==0 || strncmp(message, "PREEMPT ", 8)==0){
                     bool preempting = strncmp(message, "PREEMPT ", 8)==0;
                     const char *action_name = preempting ? "PREEMPT" : "CANCEL";
@@ -483,6 +487,7 @@ int main(int argc, char **argv) {
 
         log_line(tag, "Disconnected. Searching for scheduler again.");
     }
+    discard_job_checkpoint(&ctx,0);
     wcache_destroy(&ctx.cache);
     pthread_cond_destroy(&ctx.jobs_changed);
     pthread_mutex_destroy(&ctx.jobs_lock);

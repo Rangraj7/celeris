@@ -29,6 +29,7 @@
 #endif
 
 #define JOB_NPROC_LIMIT 64
+extern char **environ;
 
 //reading job header
 //Both JOB and JOB_CACHED use the same resource fields.
@@ -117,6 +118,7 @@ ActiveJob *alloc_job_slot(WorkerContext *ctx, int job_id) {
             job->job_id = job_id;
             job->pid = -1;
             job->output_fd = -1;
+            job->checkpoint_fd = -1;
             job->active = true;
 
             //Count the job as running only after fork succeeds.
@@ -131,6 +133,7 @@ ActiveJob *alloc_job_slot(WorkerContext *ctx, int job_id) {
 
 void release_job_slot(WorkerContext *ctx, ActiveJob *job) {
     //Keep cached binaries pinned until this job has been reaped and cleaned up.
+    close_job_checkpoint(job);
     if (job->cache_hash[0]) {
         wcache_release(&ctx->cache, job->cache_hash);
         job->cache_hash[0]='\0';
@@ -314,50 +317,71 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
 
 int launch_job(WorkerContext *ctx, ActiveJob *job, char *program, bool uploaded) {
     int fd = open(job->output_path, O_RDWR | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+
     if (fd < 0) {
         return -1;
     }
+
     job->output_fd = fd;
     uid_t uid = 0;
     gid_t gid = 0;
 
     if (ctx->is_root) {
-        //Look up nobody in the parent, before fork.
+        //Look up nobody before fork.
         struct passwd *account = getpwnam("nobody");
+
         if (account == NULL) {
             return -1;
         }
+
         uid = account->pw_uid;
         gid = account->pw_gid;
+
         if (chown(job->work_dir, uid, gid) != 0 || fchown(fd, uid, gid) != 0 || (uploaded && chown(program, uid, gid) != 0)) {
             return -1;
         }
     }
+
+    if (ctx->is_root && checkpoint_set_owner(job,uid,gid)!=0) return -1;
+
+    char checkpoint_entry[sizeof(job->checkpoint_dir)+32];
+    char **job_env=checkpoint_environment(job,checkpoint_entry,sizeof(checkpoint_entry));
+
+    if (!job_env) return -1;
+
     double started = job_now();
     pid_t pid = fork();
 
     if (pid < 0) {
+        free(job_env);
         return -1;
     }
 
     if (pid == 0) {
+        //Give this child its own checkpoint directory in its environment.
+        environ=job_env;
+
         setup_child_isolation(ctx, job, uid, gid);
-        //The current interface provides an executable without extra arguments.
+
         char *args[] = {program, NULL};
         execvp(program, args);
+
         write(STDERR_FILENO, "Could not execute program\n", sizeof("Could not execute program\n") - 1);
         _exit(127);
     }
-    //Parent and child both attempt this to avoid a scheduling race.
+
+    free(job_env);
+
+    //Both parent and child attempt this to avoid a scheduling race.
     setpgid(pid, pid);
 
-    //Publish the PID only after preparing the complete slot.
     pthread_mutex_lock(&ctx->jobs_lock);
     job->start_time = started;
     job->last_output = started;
     job->pid = pid;
     ctx->active_jobs++;
     pthread_mutex_unlock(&ctx->jobs_lock);
+
     char tag[32];
     snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
     log_line(tag, "Job %d RUNNING (PID %ld).", job->job_id, (long)pid);
@@ -498,10 +522,11 @@ int handle_job_message(WorkerContext *ctx, const char *message) {
             if (did_evict) log_line(tag,"Evicted unused cache entries.");
         }
     }
-
     if (send_cache_list(ctx,0)!=0) goto failed;
+    if (prepare_job_checkpoint(ctx,job)!=0) goto failed;
     if (launch_job(ctx,job,program,uploaded)!=0) goto failed;
-
+    //Keep pending state through cache misses; discard it after successful launch.
+    discard_job_checkpoint(ctx,request.job_id);
     return 0;
 
 cache_miss:
@@ -544,6 +569,7 @@ void kill_all_jobs(WorkerContext *ctx) {
         remove_job_directory(job->work_dir);
         release_job_slot(ctx, job);
     }
+    discard_job_checkpoint(ctx,0);
 }
 
 int begin_worker_drain(WorkerContext *ctx) {
@@ -560,6 +586,10 @@ int begin_worker_drain(WorkerContext *ctx) {
 }
 
 bool worker_jobs_pending(WorkerContext *ctx) {
+    //A received checkpoint may still be waiting for its matching JOB.
+    for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+        if (ctx->pending_checkpoints[i].active) return true;
+    }
     pthread_mutex_lock(&ctx->jobs_lock);
     for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
         if (ctx->jobs[i].active) {

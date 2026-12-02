@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include "cache.h"
+#include <sys/stat.h>
 
 #define DEFAULT_DISCOVERY_PORT 9999
 #define MAX_ACTIVE_JOBS 64
@@ -44,7 +45,17 @@ typedef struct {
     long page_faults;
     double cpu_time;
     char cache_hash[CACHE_HASH_HEX_LEN + 1];
+    char checkpoint_dir[300];
+    int checkpoint_fd;
+    bool checkpoint_seen;
+    struct stat checkpoint_stat;
 } ActiveJob;
+
+typedef struct {
+    int job_id;
+    int fd;
+    bool active;
+} PendingCheckpoint;
 
 typedef struct {
     int worker_id; /* -1 until registered with scheduler */
@@ -75,6 +86,7 @@ typedef struct {
     bool monitor_stopping;
     bool heartbeat_stopping;
     worker_cache_t cache;
+    PendingCheckpoint pending_checkpoints[MAX_ACTIVE_JOBS];
 } WorkerContext;
 
 //doscovery.c
@@ -99,4 +111,13 @@ void release_job_slot(WorkerContext *ctx, ActiveJob *job);
 int remove_job_directory(const char *path);
 int send_job_message(WorkerContext *ctx, const char *header, const void *data, size_t size);
 int send_cache_list(WorkerContext *ctx, int force);
+//checkpoint.c
+int receive_job_checkpoint(WorkerContext *ctx, const char *message);
+int prepare_job_checkpoint(WorkerContext *ctx, ActiveJob *job);
+int checkpoint_set_owner(ActiveJob *job, uid_t uid, gid_t gid);
+char **checkpoint_environment(const ActiveJob *job, char *entry, size_t capacity);
+int send_job_checkpoint(WorkerContext *ctx, ActiveJob *job);
+void close_job_checkpoint(ActiveJob *job);
+void discard_job_checkpoint(WorkerContext *ctx, int job_id);
+
 #endif
