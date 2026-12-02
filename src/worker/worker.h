@@ -1,8 +1,9 @@
 #ifndef WORKER_H
 #define WORKER_H
 
+#include "../../include/msg.h"
 #include <stdbool.h>
-#include"../../include/msg.h"
+#include <pthread.h>
 
 #define DEFAULT_DISCOVERY_PORT 9999
 #define MAX_ACTIVE_JOBS 64
@@ -20,6 +21,7 @@ typedef struct {
     bool active;
     bool finished;
     bool cancelled;
+    bool preempted;
 
     int cores;
     int ram_mb;
@@ -63,6 +65,7 @@ typedef struct {
     /* Concurrency and running jobs */
     pthread_mutex_t send_lock;
     pthread_mutex_t jobs_lock;
+    pthread_cond_t jobs_changed;
     ActiveJob jobs[MAX_ACTIVE_JOBS];
     int active_jobs;
 
@@ -82,6 +85,7 @@ void stop_job_monitor(WorkerContext *ctx);
 void kill_all_jobs(WorkerContext *ctx);
 int send_worker_heartbeat(WorkerContext *ctx, double load);
 int cancel_job(WorkerContext *ctx, int job_id);
+int preempt_job(WorkerContext *ctx, int job_id);
 
 double job_now(void);
 int begin_worker_drain(WorkerContext *ctx);

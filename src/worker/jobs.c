@@ -145,6 +145,9 @@ void release_job_slot(WorkerContext *ctx, ActiveJob *job) {
     }
 
     job->active = false;
+
+    //Wake the receiver after this job's cleanup has finished.
+    pthread_cond_broadcast(&ctx->jobs_changed);
     pthread_mutex_unlock(&ctx->jobs_lock);
 }
 
@@ -391,7 +394,9 @@ int launch_job(WorkerContext *ctx, ActiveJob *job, char *program, bool uploaded)
 
 
 //Request cancellation; the monitor handles reaping and cleanup.
-int cancel_job(WorkerContext *ctx, int job_id) {
+//Cancellation and preemption both stop the whole process group.
+//The monitor remains responsible for reaping and cleanup.
+int request_job_stop(WorkerContext *ctx, int job_id, bool preempting) {
     pthread_mutex_lock(&ctx->jobs_lock);
 
     for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
@@ -401,7 +406,7 @@ int cancel_job(WorkerContext *ctx, int job_id) {
             continue;
         }
 
-        if (job->cancelled) {
+        if (job->cancelled || job->preempted) {
             pthread_mutex_unlock(&ctx->jobs_lock);
             return 0;
         }
@@ -409,7 +414,6 @@ int cancel_job(WorkerContext *ctx, int job_id) {
         //Negative PID targets the job's whole process group.
         int result = kill(-job->pid, SIGKILL);
 
-        //If the group is gone, check the main process itself.
         if (result < 0 && errno == ESRCH) {
             result = kill(job->pid, SIGKILL);
         }
@@ -419,13 +423,56 @@ int cancel_job(WorkerContext *ctx, int job_id) {
             return -1;
         }
 
-        job->cancelled = true;
+        if (preempting) {
+            job->preempted = true;
+        } else {
+            job->cancelled = true;
+        }
+
         pthread_mutex_unlock(&ctx->jobs_lock);
         return 0;
     }
 
     pthread_mutex_unlock(&ctx->jobs_lock);
     return 1; //Already finished or not running on this worker.
+}
+
+int cancel_job(WorkerContext *ctx, int job_id) {
+    return request_job_stop(ctx, job_id, false);
+}
+
+int preempt_job(WorkerContext *ctx, int job_id) {
+    int result = request_job_stop(ctx, job_id, true);
+    if (result < 0) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&ctx->jobs_lock);
+
+    while (1) {
+        bool pending = false;
+
+        for (int i=0; i<MAX_ACTIVE_JOBS; i++) {
+            if (ctx->jobs[i].active && ctx->jobs[i].job_id == job_id) {
+                pending = true;
+                break;
+            }
+        }
+
+        if (!pending) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return result;
+        }
+
+        if (ctx->monitor_stopping) {
+            pthread_mutex_unlock(&ctx->jobs_lock);
+            return -1;
+        }
+
+        //Release the lock while the monitor reaps, flushes and removes the old job.
+        //Wait before accepting a new JOB with the same ID.
+        pthread_cond_wait(&ctx->jobs_changed, &ctx->jobs_lock);
+    }
 }
 
 int handle_job_message(WorkerContext *ctx, const char *message) {
@@ -679,7 +726,7 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
     snprintf(reason, capacity, "Unknown termination status");
 }
 
-void *monitor_jobs(void *arg) {
+void *monitor_jobs_loop(void *arg) {
     WorkerContext *ctx = arg;
 
     while (1) {
@@ -713,6 +760,7 @@ void *monitor_jobs(void *arg) {
             }
             //Read this flag while holding the lock used by cancel_job().
             bool cancelled = job->cancelled;
+            bool preempted = job->preempted;
             pthread_mutex_unlock(&ctx->jobs_lock);
 
             if (result < 0) {
@@ -797,7 +845,7 @@ void *monitor_jobs(void *arg) {
             char tag[32];
             snprintf(tag, sizeof(tag), "WORKER %d", ctx->worker_id);
 
-            if (!cancelled) {
+            if (!cancelled && !preempted) {
                 char header[256];
 
                 if (reason[0] == '\0') {
@@ -815,6 +863,8 @@ void *monitor_jobs(void *arg) {
                 } else {
                     log_line(tag, "Job %d FAILED. Diagnosis: %s", job->job_id, reason);
                 }
+            } else if (preempted) {
+                log_line(tag, "Job %d PREEMPTED. Process reaped.", job->job_id);
             } else {
                 log_line(tag, "Job %d CANCELLED. Process reaped.", job->job_id);
             }
@@ -831,6 +881,19 @@ void *monitor_jobs(void *arg) {
 
         poll(NULL, 0, 100);
     }
+}
+
+//wake a preemption waiter, including when the monitor exits on an error.
+void *monitor_jobs(void *arg) {
+    WorkerContext *ctx = arg;
+    monitor_jobs_loop(arg);
+
+    pthread_mutex_lock(&ctx->jobs_lock);
+    ctx->monitor_stopping = true;
+    pthread_cond_broadcast(&ctx->jobs_changed);
+    pthread_mutex_unlock(&ctx->jobs_lock);
+
+    return NULL;
 }
 
 int start_job_monitor(WorkerContext *ctx) {

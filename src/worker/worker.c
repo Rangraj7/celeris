@@ -226,6 +226,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (pthread_cond_init(&ctx.jobs_changed, NULL) != 0) {
+        pthread_mutex_destroy(&ctx.jobs_lock);
+        pthread_mutex_destroy(&ctx.send_lock);
+        fprintf(stderr, "Could not initialize job condition variable.\n");
+        return 1;
+    }
+
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = request_drain_signal;
@@ -361,32 +368,28 @@ int main(int argc, char **argv) {
                         log_line(tag, "Could not receive or start job.");
                         break;
                     }
-                }else if(strncmp(message, "CANCEL ", 7)==0){
-                    const char *text = message + 7;
+                }else if(strncmp(message, "CANCEL ", 7)==0 || strncmp(message, "PREEMPT ", 8)==0){
+                    bool preempting = strncmp(message, "PREEMPT ", 8)==0;
+                    const char *action_name = preempting ? "PREEMPT" : "CANCEL";
+                    const char *text = message + (preempting ? 8 : 7);
                     char *end;
                     errno = 0;
-
                     long long job_id = strtoll(text, &end, 10);
-
                     if (errno != 0 || end == text || *end != '\0' || job_id < 1 || job_id > INT_MAX) {
-                        log_line(tag, "Invalid CANCEL message: %s", message);
+                        log_line(tag, "Invalid %s message: %s", action_name, message);
                         continue;
                     }
-
-                    int result = cancel_job(&ctx, (int)job_id);
-
+                    int result = preempting ? preempt_job(&ctx, (int)job_id) : cancel_job(&ctx, (int)job_id);
                     if (result < 0) {
-                        log_line(tag, "Could not cancel job %d.", (int)job_id);
+                        log_line(tag, "Could not process %s for job %d.", action_name, (int)job_id);
                         break;
                     }
-
                     if (result == 1) {
                         log_line(tag, "Job %d is no longer running here.", (int)job_id);
                     }
                 }else{
                     log_line(tag, "Received: %s", message);
                 }
-
                 last_message = job_now();
             }
 
@@ -467,6 +470,7 @@ int main(int argc, char **argv) {
 
         log_line(tag, "Disconnected. Searching for scheduler again.");
     }
+    pthread_cond_destroy(&ctx.jobs_changed);
     pthread_mutex_destroy(&ctx.jobs_lock);
     pthread_mutex_destroy(&ctx.send_lock);
     return 0;
