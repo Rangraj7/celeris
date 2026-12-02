@@ -299,7 +299,8 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
     }
     //Drop supplementary groups, then group ID, then user ID.
     if (ctx->is_root && (setgroups(0, NULL) != 0 || setgid(gid) != 0 || setuid(uid) != 0)) {
-        write(STDERR_FILENO, "Privilege change failed\n", sizeof("Privilege change failed\n") - 1);
+        ssize_t n = write(STDERR_FILENO, "Privilege change failed\n", sizeof("Privilege change failed\n") - 1);
+        (void)n;
         _exit(126);
     }
 
@@ -310,7 +311,8 @@ void setup_child_isolation(const WorkerContext *ctx, const ActiveJob *job, uid_t
     struct rlimit core_files = {0, 0};
 
     if (setrlimit(RLIMIT_CPU, &cpu) != 0 || setrlimit(RLIMIT_AS, &ram) != 0 || setrlimit(RLIMIT_NPROC, &processes) != 0 || setrlimit(RLIMIT_CORE, &core_files) != 0) {
-        write(STDERR_FILENO, "Resource limit setup failed\n", sizeof("Resource limit setup failed\n") - 1);
+        ssize_t n = write(STDERR_FILENO, "Resource limit setup failed\n", sizeof("Resource limit setup failed\n") - 1);
+        (void)n;
         _exit(126);
     }
 }
@@ -366,7 +368,8 @@ int launch_job(WorkerContext *ctx, ActiveJob *job, char *program, bool uploaded)
         char *args[] = {program, NULL};
         execvp(program, args);
 
-        write(STDERR_FILENO, "Could not execute program\n", sizeof("Could not execute program\n") - 1);
+        ssize_t n = write(STDERR_FILENO, "Could not execute program\n", sizeof("Could not execute program\n") - 1);
+        (void)n;
         _exit(127);
     }
 

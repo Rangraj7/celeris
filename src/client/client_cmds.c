@@ -675,7 +675,7 @@ static void _handle_migrate(ClientContext *ctx, int argc, char **argv) {
     fflush(stdout);
 }
 
-static void _handle_crons(ClientContext *ctx, int argc, char **argv) {
+static void _handle_crons(ClientContext *ctx, int argc) {
     if (argc != 1) {
         printf("Usage: crons\n");
         fflush(stdout);
@@ -775,7 +775,7 @@ int client__handle_command_line(ClientContext *ctx, char *line) {
     } else if (strcmp(argv[0], "migrate") == 0) {
         _handle_migrate(ctx, argc, argv);
     } else if (strcmp(argv[0], "crons") == 0) {
-        _handle_crons(ctx, argc, argv);
+        _handle_crons(ctx, argc);
     } else if (strcmp(argv[0], "cancel-cron") == 0) {
         _handle_cancel_cron(ctx, argc, argv);
     } else {
