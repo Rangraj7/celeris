@@ -86,6 +86,16 @@ typedef struct {
     char reason[256];
 } PendingDispatch;
 
+typedef struct {
+    int skipped_job_id;
+    int favored_job_id;
+    char skipped_user[256];
+    char favored_user[256];
+} QuotaSkip;
+
+static QuotaSkip *prev_quota_skips = NULL;
+static size_t prev_quota_skip_count = 0;
+
 void* discovery_thread(void* arg);
 void* handle_connection(void* arg);
 void* handle_worker(void* arg);
@@ -132,6 +142,7 @@ static int parse_submit_request(const char *buf, const char *user,
         snprintf(err_buf, err_cap, "Invalid SUBMIT syntax");
         return -1;
     }
+
     char flags_copy[MSG_MAX_LEN];
     snprintf(flags_copy, sizeof(flags_copy), "%s", buf + offset);
     char *sptr = NULL;
@@ -171,10 +182,12 @@ static int parse_submit_request(const char *buf, const char *user,
         }
         tok = strtok_r(NULL, " \t", &sptr);
     }
+
     if (req->has_every && req->has_depends_on) {
         snprintf(err_buf, err_cap, "Cannot combine -every with -depends-on");
         return -1;
     }
+
     req->job.state = QUEUED;
     req->job.queued_at = time(NULL);
     snprintf(req->job.user, sizeof(req->job.user), "%s", user);
@@ -1187,17 +1200,72 @@ static void format_worker_choice_reason(const Worker *chosen, const Worker *seco
     }
 }
 
+static int quota_skip_exists(const QuotaSkip *list, size_t count,
+                             int skipped_job_id, int favored_job_id) {
+    for (size_t i = 0; i < count; i++) {
+        if (list[i].skipped_job_id == skipped_job_id &&
+            list[i].favored_job_id == favored_job_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int get_cluster_total_cores_locked(void) {
+    int total = 0;
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        const Worker *w = &worker_vec->workers[i];
+        if (w->state != DEAD && w->sock != NULL) {
+            total += w->cores;
+        }
+    }
+    return total;
+}
+
+static int get_user_running_cores_locked(const char *user) {
+    int cores = 0;
+    for (size_t i = 0; i < job_table->size; i++) {
+        const Job *j = job_table->entries[i];
+        if (j->state == RUNNING && !strcmp(j->user, user)) {
+            cores += j->cores;
+        }
+    }
+    return cores;
+}
+
 static int should_skip_for_quota_locked(const Job *job,
                                         const SchedCandidate *cands,
-                                        size_t cand_count) {
-    (void)job;
-    (void)cands;
-    (void)cand_count;
+                                        size_t cand_count,
+                                        size_t cur_idx,
+                                        int *out_favored_job_id,
+                                        char *out_favored_user,
+                                        size_t user_cap) {
+    int total_cores = get_cluster_total_cores_locked();
+    if (total_cores <= 0) return 0;
+
+    int user_cores = get_user_running_cores_locked(job->user);
+    if ((long)user_cores * 2 <= (long)total_cores) return 0;
+
+    for (size_t offset = 1; offset < cand_count; offset++) {
+        size_t idx = (cur_idx + offset) % cand_count;
+        Job *other = job_table_get_locked(cands[idx].job_id);
+        if (!other || other->state != QUEUED || other->held_by_job_id != 0) continue;
+        if (!strcmp(other->user, job->user)) continue;
+        int other_cores = get_user_running_cores_locked(other->user);
+        if ((long)other_cores * 2 <= (long)total_cores) {
+            if (out_favored_job_id) *out_favored_job_id = other->job_id;
+            if (out_favored_user && user_cap > 0) {
+                snprintf(out_favored_user, user_cap, "%s", other->user);
+            }
+            return 1;
+        }
+    }
     return 0;
 }
 
 static int find_best_worker_locked(const Job *job, const Worker **out_second) {
     if (out_second) *out_second = NULL;
+
     int exclude_id = job->migrate_exclude_worker;
     int has_non_excluded = 0;
     if (exclude_id != -1) {
@@ -1213,9 +1281,11 @@ static int find_best_worker_locked(const Job *job, const Worker **out_second) {
             }
         }
     }
+
     int chosen_ind = -1;
     const Worker *chosen = NULL;
     const Worker *second = NULL;
+
     for (size_t i = 0; i < worker_vec->size; i++) {
         const Worker *w = &worker_vec->workers[i];
         if (w->state != ALIVE || w->sock == NULL) continue;
@@ -1233,6 +1303,7 @@ static int find_best_worker_locked(const Job *job, const Worker **out_second) {
             second = w;
         }
     }
+
     if (out_second) *out_second = second;
     return chosen_ind;
 }
@@ -1241,22 +1312,29 @@ void run_schedule_pass(void) {
     pthread_mutex_lock(&queue->mut);
     if (queue->size == 0) {
         pthread_mutex_unlock(&queue->mut);
+        free(prev_quota_skips);
+        prev_quota_skips = NULL;
+        prev_quota_skip_count = 0;
         return;
     }
     pthread_mutex_lock(&job_table->mut);
     pthread_mutex_lock(&worker_vec_mut);
+
     time_t now = time(NULL);
     size_t max_cands = (size_t)queue->size;
     SchedCandidate *cands = (SchedCandidate *)malloc(max_cands * sizeof(SchedCandidate));
     PendingDispatch *dispatches = (PendingDispatch *)malloc(max_cands * sizeof(PendingDispatch));
-    if (!cands || !dispatches) {
+    QuotaSkip *curr_skips = (QuotaSkip *)malloc(max_cands * sizeof(QuotaSkip));
+    if (!cands || !dispatches || !curr_skips) {
         free(cands);
         free(dispatches);
+        free(curr_skips);
         pthread_mutex_unlock(&worker_vec_mut);
         pthread_mutex_unlock(&job_table->mut);
         pthread_mutex_unlock(&queue->mut);
         error("scheduler: malloc error");
     }
+
     size_t cand_count = 0;
     for (int i = 0; i < queue->size; i++) {
         Job *j = job_table_get_locked(queue->job_ids[i]);
@@ -1265,16 +1343,35 @@ void run_schedule_pass(void) {
         cands[cand_count].eff_prio = (algo == 1) ? get_priority(j, now) : j->prio;
         cand_count++;
     }
+
     if (cand_count > 1) {
         qsort(cands, cand_count, sizeof(SchedCandidate),
               algo == 0 ? cmp_cand_fifo : cmp_cand_prio);
     }
+
     size_t dispatch_count = 0;
+    size_t curr_skip_count = 0;
+    int skipped_any = 0;
+
     for (size_t i = 0; i < cand_count; i++) {
         Job *job = job_table_get_locked(cands[i].job_id);
         if (!job || job->state != QUEUED) continue;
         if (job->held_by_job_id != 0) continue;
-        if (should_skip_for_quota_locked(job, cands, cand_count)) continue;
+
+        int favored_id = -1;
+        char favored_user[256] = {0};
+        if (should_skip_for_quota_locked(job, cands, cand_count, i,
+                                         &favored_id, favored_user, sizeof(favored_user))) {
+            skipped_any = 1;
+            if (!quota_skip_exists(curr_skips, curr_skip_count, job->job_id, favored_id)) {
+                QuotaSkip *qs = &curr_skips[curr_skip_count++];
+                qs->skipped_job_id = job->job_id;
+                qs->favored_job_id = favored_id;
+                snprintf(qs->skipped_user, sizeof(qs->skipped_user), "%s", job->user);
+                snprintf(qs->favored_user, sizeof(qs->favored_user), "%s", favored_user);
+            }
+            continue;
+        }
 
         const Worker *second = NULL;
         int worker_ind = find_best_worker_locked(job, &second);
@@ -1284,17 +1381,21 @@ void run_schedule_pass(void) {
             }
             continue;
         }
+
         Worker *w = &worker_vec->workers[worker_ind];
         PendingDispatch *pd = &dispatches[dispatch_count++];
         format_worker_choice_reason(w, second, job, pd->reason, sizeof(pd->reason));
+
         w->free_cores -= job->cores;
         w->free_ram -= job->ram;
         w->free_gpu -= job->gpu;
         w->jobs++;
+
         pd->ws = w->sock;
         worker_sock_retain(pd->ws);
         pd->worker_id = w->id;
         pd->eff_prio = cands[i].eff_prio;
+
         remove_job_id_locked(job->job_id);
         job->state = RUNNING;
         job->worker_id = w->id;
@@ -1302,12 +1403,33 @@ void run_schedule_pass(void) {
         job->running_notified = 0;
         job->pending_finish = 0;
         job->migrate_exclude_worker = -1;
+
         pd->dispatch = job_make_dispatch(job);
     }
+
     pthread_mutex_unlock(&worker_vec_mut);
     pthread_mutex_unlock(&job_table->mut);
     pthread_mutex_unlock(&queue->mut);
     free(cands);
+
+    for (size_t k = 0; k < curr_skip_count; k++) {
+        QuotaSkip *qs = &curr_skips[k];
+        if (!quota_skip_exists(prev_quota_skips, prev_quota_skip_count,
+                               qs->skipped_job_id, qs->favored_job_id)) {
+            log_line("SCHEDULER", "Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)",
+                     qs->skipped_job_id, qs->skipped_user, qs->favored_job_id, qs->favored_user);
+        }
+    }
+    free(prev_quota_skips);
+    if (curr_skip_count > 0) {
+        prev_quota_skips = curr_skips;
+        prev_quota_skip_count = curr_skip_count;
+    } else {
+        free(curr_skips);
+        prev_quota_skips = NULL;
+        prev_quota_skip_count = 0;
+    }
+
     for (size_t k = 0; k < dispatch_count; k++) {
         PendingDispatch *pd = &dispatches[k];
         if (algo == 0) {
@@ -1322,6 +1444,10 @@ void run_schedule_pass(void) {
         send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch);
     }
     free(dispatches);
+
+    if (dispatch_count > 0 && skipped_any) {
+        wakeup_scheduler();
+    }
 }
 
 void worker_send_failure(int worker_id, JobDispatch job) {
