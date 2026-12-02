@@ -251,6 +251,10 @@ int main(int argc, char **argv) {
 
     log_line("WORKER", "Initialized (Cores: %d, RAM: %dMB, GPU: %d, Discovery UDP: %d)",ctx.cores, ctx.ram_mb, ctx.gpu, ctx.discovery_port);
 
+    if (wcache_init(&ctx.cache)!=0) {
+        log_line("WORKER","Could not initialize cache; check OSN_CACHE_DIR and OSN_CACHE_SIZE_MB.");
+        return 1;
+    }
     bool registered_before = false;
     while(1){
         if (drain_requested) {
@@ -288,6 +292,15 @@ int main(int argc, char **argv) {
                 return 1;
             }
             log_line("WORKER", "Retrying connection in 1 second...");
+            sleep(1);
+            continue;
+        }
+        //Previous jobs have been stopped before reconnecting, so a rescan is safe.
+        if ((registered_before && wcache_scan_dir(&ctx.cache)!=0) || send_cache_list(&ctx,1)!=0) {
+            close(ctx.sched_fd);
+            ctx.sched_fd=-1;
+            ctx.worker_id=-1;
+            if (!registered_before) return 1;
             sleep(1);
             continue;
         }
@@ -362,7 +375,7 @@ int main(int argc, char **argv) {
                     break;
                 }
 
-                if(strncmp(message, "JOB ", 4)==0){
+                                if(strncmp(message, "JOB ", 4)==0 || strncmp(message, "JOB_CACHED ", 11)==0){
                     //An assignment already dispatched before DRAIN may still arrive.
                     if (handle_job_message(&ctx, message) != 0) {
                         log_line(tag, "Could not receive or start job.");
@@ -470,6 +483,7 @@ int main(int argc, char **argv) {
 
         log_line(tag, "Disconnected. Searching for scheduler again.");
     }
+    wcache_destroy(&ctx.cache);
     pthread_cond_destroy(&ctx.jobs_changed);
     pthread_mutex_destroy(&ctx.jobs_lock);
     pthread_mutex_destroy(&ctx.send_lock);

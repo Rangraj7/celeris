@@ -4,6 +4,7 @@
 #include "../../include/msg.h"
 #include <stdbool.h>
 #include <pthread.h>
+#include "cache.h"
 
 #define DEFAULT_DISCOVERY_PORT 9999
 #define MAX_ACTIVE_JOBS 64
@@ -42,6 +43,7 @@ typedef struct {
     int peak_ram;
     long page_faults;
     double cpu_time;
+    char cache_hash[CACHE_HASH_HEX_LEN + 1];
 } ActiveJob;
 
 typedef struct {
@@ -72,6 +74,7 @@ typedef struct {
     pthread_t monitor_thread;
     bool monitor_stopping;
     bool heartbeat_stopping;
+    worker_cache_t cache;
 } WorkerContext;
 
 //doscovery.c
@@ -95,4 +98,5 @@ bool worker_jobs_pending(WorkerContext *ctx);
 void release_job_slot(WorkerContext *ctx, ActiveJob *job);
 int remove_job_directory(const char *path);
 int send_job_message(WorkerContext *ctx, const char *header, const void *data, size_t size);
+int send_cache_list(WorkerContext *ctx, int force);
 #endif
