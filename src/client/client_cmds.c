@@ -230,7 +230,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
 
     if (req.has_group) {
         size_t cur = strlen(wire);
-        n = snprintf(wire + cur, sizeof(wire) - cur, " GROUP %d", req.group_id);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " -group %d", req.group_id);
         if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
             printf("[Client] Submit command too long.\n");
             fflush(stdout);
@@ -239,7 +239,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     }
     if (req.has_depends_on) {
         size_t cur = strlen(wire);
-        n = snprintf(wire + cur, sizeof(wire) - cur, " DEPENDS %s", req.depends_on);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " -depends-on %s", req.depends_on);
         if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
             printf("[Client] Submit command too long.\n");
             fflush(stdout);
@@ -248,7 +248,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     }
     if (req.preemptible) {
         size_t cur = strlen(wire);
-        n = snprintf(wire + cur, sizeof(wire) - cur, " PREEMPTIBLE");
+        n = snprintf(wire + cur, sizeof(wire) - cur, " -preemptible");
         if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
             printf("[Client] Submit command too long.\n");
             fflush(stdout);
@@ -257,7 +257,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     }
     if (req.every_sec > 0) {
         size_t cur = strlen(wire);
-        n = snprintf(wire + cur, sizeof(wire) - cur, " EVERY %d", req.every_sec);
+        n = snprintf(wire + cur, sizeof(wire) - cur, " -every %d", req.every_sec);
         if (n < 0 || cur + (size_t)n >= sizeof(wire)) {
             printf("[Client] Submit command too long.\n");
             fflush(stdout);
