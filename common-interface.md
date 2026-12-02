@@ -25,6 +25,9 @@ After the handshake, communication is asynchronous:
 - Submit:
   - Request: `SUBMIT <binary> <cores> <ram> <time> <prio> <gpu>`
   - Reply: `JOB <job_id>` or `QUEUE_FULL`
+  - Optional trailing flags: `[-depends-on <deps>] [-group <id>] [-preemptible] [-every <sec>]`
+    - `<deps>`: comma-separated job IDs and/or `g<group_id>` (e.g. `1,2,g3`); cannot be combined with `-every`.
+    - Additional replies: `CRON <template_id>` (when `-every` is set) or `ERROR <reason>` (unknown dependency/group ID or invalid flag combination).
 
 - Nodes:
   - Request: `NODES`
@@ -63,6 +66,26 @@ After the handshake, communication is asynchronous:
 - Unfollow Logs (on Ctrl+C):
   - Request: `UNFOLLOW <job_id>` (no reply; client returns to prompt immediately and ignores any in-flight `LOG_CHUNK`/`LOG_END` for unfollowed jobs)
 
+- Crons:
+  - Request: `CRONS`
+  - Reply: `CRONS <count>` followed by `<count>` lines:
+    `<template_id> <interval> <runs> <user> <binary>`
+
+- Cancel Cron:
+  - Request: `CANCEL_CRON <template_id>`
+  - Reply: `CRON_CANCELLED <template_id>`
+  - Error: `ERROR Cron <template_id> not found` or `ERROR Cron <template_id> already cancelled`
+
+- Migrate Job:
+  - Request: `MIGRATE <job_id>`
+  - Reply: `MIGRATING <job_id> <worker_id> <ckpt_num>` (`<ckpt_num>` is `0` if no checkpoint saved yet)
+  - Error: `ERROR Job <job_id> not found` or `ERROR Job <job_id> cannot be migrated (state: <state>)`
+
+- Checkpoint Status (queried alongside `STATUS`):
+  - Request: `CKPT_STATUS <job_id>`
+  - Reply: `CKPT_STATUS <job_id> <ckpt_num> <size_bytes> <age_sec>` (`0 0 0` if no checkpoint yet)
+  - Error: `ERROR Job <job_id> not found`
+
 ## Scheduler to Client (Async)
 
 - Event:
@@ -75,6 +98,12 @@ After the handshake, communication is asynchronous:
     - `EVENT Job <job_id> (attempt <n>) RUNNING on Worker <id>.` (for retries where `<n> > 1`)
     - `EVENT Job <job_id> FAILED_PERMANENT (exceeded 3 retry attempts).`
     - `EVENT Job <job_id> <old_state> -> CANCELLED (requested by <username>).`
+  - Other events:
+    - `EVENT Job <job_id> moved from WAITING to QUEUED (dependency satisfied).`
+    - `EVENT Job <job_id> WAITING -> CANCELLED (dependency <dep_id> failed).`
+    - `EVENT Job <job_id> preempted on Worker <id> and moved back to QUEUED.`
+    - `EVENT Cron <template_id> injected Job <job_id> (run #<n>).`
+    - `EVENT Job <job_id> stopped on Worker <id> and moved back to QUEUED; it resumes from checkpoint #<n>.`
 
 - Streaming Log Frames:
   - `LOG_CHUNK <job_id> <nbytes>` followed immediately by `<nbytes>` raw bytes (never interleaved with `EVENT` or command replies).
@@ -90,6 +119,26 @@ After the handshake, communication is asynchronous:
 - Cancel Job:
   - `CANCEL <job_id>`
   - Worker kills the job with `SIGKILL`, reaps it with `waitpid()`, and cleans up `/tmp/osn_job_<job_id>`.
+
+- Preempt Job:
+  - `PREEMPT <job_id>`
+  - Worker kills the job with `SIGKILL`, reaps it with `waitpid()`, cleans up `/tmp/osn_job_<job_id>`, and does not send `DONE`/`FAIL`.
+
+- Dispatch Cached Job:
+  - `JOB_CACHED <job_id> <bin_path> <cores> <ram> <time> <gpu> <username> <hash> <file_size>`
+  - `<hash>`: hex SHA-256 (or SHA-1) content hash of the binary.
+  - If `<file_size>` > `0`: followed immediately by `<file_size>` raw bytes via `send_bytes()`; worker stores the binary in cache (evicting LRU entries if over `OSN_CACHE_SIZE_MB`, never evicting this file or files used by running jobs) and runs the job.
+  - If `<file_size>` == `0`: no raw bytes follow; worker runs from its cached copy (updating LRU timestamp), or replies `CACHE_MISS <job_id> <hash>` if the cached file is missing on disk.
+  - Bare PATH commands continue to use `JOB ... 0` (no caching, no transfer).
+
+- Send Checkpoint:
+  - `CHECKPOINT <job_id> <nbytes>`
+  - Followed immediately by `<nbytes>` raw bytes via `send_bytes()`.
+  - Sent immediately before `JOB` / `JOB_CACHED` when the job has a saved checkpoint; worker writes it to `/tmp/osn_job_<job_id>/checkpoint/state` before starting the job.
+
+- Migrate Job:
+  - `MIGRATE <job_id>`
+  - Worker sends `SIGTERM` to the job, waits up to 2 seconds for a final checkpoint/exit, then sends `SIGKILL` if still running, reaps with `waitpid()`, flushes any updated `CHECKPOINT` and remaining `OUTPUT`, cleans up `/tmp/osn_job_<job_id>`, and replies `MIGRATED <job_id>` (does not send `DONE`/`FAIL`).
 
 ## Worker to Scheduler
 
@@ -120,3 +169,20 @@ After the handshake, communication is asynchronous:
 - Drain:
   - `DRAIN`
   - Scheduler marks the worker `DRAINING` and stops assigning it new jobs. Worker finishes its active jobs, flushes output and `DONE`/`FAIL`, then disconnects cleanly.
+
+- Cache List (no reply expected):
+  - `CACHE_LIST <count>` followed by `<count>` lines of `<hash>`
+  - Sent after registration (startup/reconnect) and after any LRU cache eviction so the scheduler knows which hashes the worker holds.
+
+- Cache Miss:
+  - `CACHE_MISS <job_id> <hash>`
+  - Sent when a `JOB_CACHED` with `<file_size> == 0` references a missing cached file; scheduler drops `<hash>` for this worker and resends `JOB_CACHED` with `<file_size> > 0` without counting as a retry attempt.
+
+- Checkpoint Upload (no reply expected):
+  - `CHECKPOINT <job_id> <nbytes>`
+  - Followed immediately by `<nbytes>` raw bytes via `send_bytes()`.
+  - Sent whenever `$OSN_CHECKPOINT_DIR/state` changes (polled roughly every 500 ms, plus final check during `MIGRATE`).
+
+- Job Migrated:
+  - `MIGRATED <job_id>`
+  - Confirms the job has stopped and its final checkpoint/output have been flushed; scheduler frees the worker's resources and moves the job back to `QUEUED` (without costing a retry attempt, excluding this worker if another qualifies).
