@@ -11,6 +11,7 @@
 #include "utils.h"
 #include "./udp.h"
 #include "./tcp.h"
+#include "./sha256.h"
 #include "./worker.h"
 #include "./worker_vector.h"
 #include "./client.h"
@@ -96,6 +97,12 @@ typedef struct {
 } PendingDispatch;
 
 typedef struct {
+    WorkerSock *ws;
+    int worker_id;
+    JobDispatch dispatch;
+} CacheMissResendArgs;
+
+typedef struct {
     int skipped_job_id;
     int favored_job_id;
     char skipped_user[256];
@@ -125,10 +132,12 @@ void* handle_client(void* arg);
 void* scheduler_thread(void* arg);
 void* heartbeat_thread(void* arg);
 void* cron_thread(void* arg);
+void* cache_miss_resend_thread(void* arg);
 void wakeup_scheduler(void);
 void run_schedule_pass(void);
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
-                        const PreemptedVictim *victims, size_t victim_count);
+                        const PreemptedVictim *victims, size_t victim_count,
+                        int force_send, int notify_running);
 void send_to_user(const char *user, const char *fmt, ...);
 void send_log_chunk_to_subs(ClientSock **subs, size_t count, int job_id, const char *data, size_t len);
 void send_log_end_to_subs(ClientSock **subs, size_t count, int job_id, JobState state);
@@ -159,6 +168,41 @@ static int parse_positive_int(const char *s, int *out) {
     }
     *out = (int)val;
     return 0;
+}
+
+static void populate_job_binary_hash(Job *job) {
+    job->bin_hash[0] = '\0';
+    if (strchr(job->bin, '/') != NULL && sha256_file_hex(job->bin, job->bin_hash) == 0) {
+        job->is_path_cmd = 0;
+    } else {
+        job->is_path_cmd = 1;
+    }
+}
+
+static int worker_has_hash_by_id(int worker_id, const char *hash) {
+    int found = 0;
+    pthread_mutex_lock(&worker_vec_mut);
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        if (worker_vec->workers[i].id == worker_id) {
+            found = worker_has_hash(&worker_vec->workers[i], hash);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&worker_vec_mut);
+    return found;
+}
+
+static void worker_cache_add_by_id(int worker_id, const char *hash) {
+    pthread_mutex_lock(&worker_vec_mut);
+    for (size_t i = 0; i < worker_vec->size; i++) {
+        if (worker_vec->workers[i].id == worker_id) {
+            if (worker_vec->workers[i].state != DEAD) {
+                worker_cache_add(&worker_vec->workers[i], hash);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&worker_vec_mut);
 }
 
 static int parse_submit_request(const char *buf, const char *user,
@@ -222,7 +266,7 @@ static int parse_submit_request(const char *buf, const char *user,
     snprintf(req->job.user, sizeof(req->job.user), "%s", user);
     req->job.group_id = req->has_group ? req->group_id : 0;
     req->job.preemptible = req->preemptible;
-    req->job.is_path_cmd = (strchr(req->job.bin, '/') == NULL) ? 1 : 0;
+    populate_job_binary_hash(&req->job);
     return 0;
 }
 
@@ -518,6 +562,7 @@ void inject_cron_job(int template_id, const Job *tmpl) {
     Job job = *tmpl;
     job.state = QUEUED;
     job.queued_at = time(NULL);
+    populate_job_binary_hash(&job);
     int job_id = -1;
     if (submit_queued_job(&job, &job_id) == 0) {
         int run_num = cron_table_inc_runs(template_id);
@@ -538,6 +583,16 @@ void check_cron_jobs(void) {
         inject_cron_job(due[i].id, &due[i].tmpl);
     }
     free(due);
+}
+
+void* cache_miss_resend_thread(void* arg) {
+    CacheMissResendArgs *args = (CacheMissResendArgs *)arg;
+    WorkerSock *ws = args->ws;
+    int worker_id = args->worker_id;
+    JobDispatch dispatch = args->dispatch;
+    free(args);
+    send_job_to_worker(ws, worker_id, dispatch, NULL, 0, 1, 0);
+    return NULL;
 }
 
 int main(int argc, char** argv) {
@@ -672,7 +727,10 @@ void* handle_connection(void* arg) {
                             .missed_heartbeats = 0,
                             .last_heartbeat = monotonic_now(),
                             .state = ALIVE,
-                            .sock = ws
+                            .sock = ws,
+                            .cached_hashes = NULL,
+                            .cache_count = 0,
+                            .cache_cap = 0
                         };
                         if (send_msg(conn_sock, "SCHEDULER %d", worker.id) < 0) {
                             pthread_mutex_unlock(&worker_vec_mut);
@@ -795,6 +853,111 @@ void* handle_worker(void* arg) {
                 }
                 wakeup_scheduler();
             }
+        } else if (tok != NULL && !strcmp(tok, "CACHE_LIST")) {
+            int count = 0;
+            if (sscanf(buf, "CACHE_LIST %d", &count) == 1 && count >= 0) {
+                char **hashes = NULL;
+                size_t actual = 0;
+                int disc = 0;
+                if (count > 0) {
+                    hashes = (char **)malloc((size_t)count * sizeof(char *));
+                    if (!hashes) error("scheduler: malloc error");
+                    char hbuf[256];
+                    for (int k = 0; k < count; k++) {
+                        if (!recv_msg(&reader, hbuf, sizeof(hbuf))) {
+                            disc = 1;
+                            break;
+                        }
+                        size_t hlen = strlen(hbuf);
+                        while (hlen > 0 && (hbuf[hlen - 1] == '\r' || hbuf[hlen - 1] == ' ')) {
+                            hbuf[--hlen] = '\0';
+                        }
+                        if (hlen == 0) continue;
+                        int dup = 0;
+                        for (size_t j = 0; j < actual; j++) {
+                            if (!strcmp(hashes[j], hbuf)) {
+                                dup = 1;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        hashes[actual] = (char *)malloc(hlen + 1);
+                        if (!hashes[actual]) error("scheduler: malloc error");
+                        memcpy(hashes[actual], hbuf, hlen + 1);
+                        actual++;
+                    }
+                }
+                if (disc) {
+                    for (size_t k = 0; k < actual; k++) free(hashes[k]);
+                    free(hashes);
+                    break;
+                }
+                pthread_mutex_lock(&worker_vec_mut);
+                int updated = 0;
+                for (size_t i = 0; i < worker_vec->size; i++) {
+                    if (worker_vec->workers[i].id == worker_id) {
+                        Worker *w = &worker_vec->workers[i];
+                        if (w->state != DEAD) {
+                            worker_cache_replace(w, hashes, actual);
+                            updated = 1;
+                        }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&worker_vec_mut);
+                if (!updated) {
+                    for (size_t k = 0; k < actual; k++) free(hashes[k]);
+                    free(hashes);
+                } else {
+                    log_line("SCHEDULER", "Worker %d cache list updated (%zu entries)", worker_id, actual);
+                    wakeup_scheduler();
+                }
+            }
+        } else if (tok != NULL && !strcmp(tok, "CACHE_MISS")) {
+            int job_id = 0;
+            char hash[128] = {0};
+            if (sscanf(buf, "CACHE_MISS %d %127s", &job_id, hash) == 2) {
+                pthread_mutex_lock(&worker_vec_mut);
+                for (size_t i = 0; i < worker_vec->size; i++) {
+                    if (worker_vec->workers[i].id == worker_id) {
+                        worker_cache_remove(&worker_vec->workers[i], hash);
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&worker_vec_mut);
+
+                JobDispatch dispatch;
+                int active = 0;
+                pthread_mutex_lock(&job_table->mut);
+                Job *j = job_table_get_locked(job_id);
+                if (j && j->state == RUNNING && j->worker_id == worker_id) {
+                    dispatch = job_make_dispatch(j);
+                    active = 1;
+                }
+                pthread_mutex_unlock(&job_table->mut);
+
+                if (active) {
+                    log_line("SCHEDULER", "Job %d: cache miss (sha256 %.8s...) on Worker %d, resending binary",
+                             job_id, hash, worker_id);
+                    CacheMissResendArgs *rargs = (CacheMissResendArgs *)malloc(sizeof(CacheMissResendArgs));
+                    if (!rargs) {
+                        job_dispatch_free(&dispatch);
+                        error("scheduler: malloc error");
+                    }
+                    worker_sock_retain(ws);
+                    rargs->ws = ws;
+                    rargs->worker_id = worker_id;
+                    rargs->dispatch = dispatch;
+                    pthread_t rthr;
+                    if (pthread_create(&rthr, NULL, cache_miss_resend_thread, rargs) == 0) {
+                        pthread_detach(rthr);
+                    } else {
+                        worker_sock_release(ws);
+                        job_dispatch_free(&rargs->dispatch);
+                        free(rargs);
+                    }
+                }
+            }
         } else if (tok != NULL && !strcmp(tok, "OUTPUT")) {
             int job_id = 0;
             size_t nbytes = 0;
@@ -904,6 +1067,7 @@ void* handle_worker(void* arg) {
                 w->free_gpu = w->gpu;
                 became_dead = 1;
             }
+            worker_cache_clear(w);
             vec_ws = w->sock;
             w->sock = NULL;
             break;
@@ -1588,6 +1752,7 @@ void check_worker_heartbeats(void) {
                 w->free_cores = w->cores;
                 w->free_ram = w->ram;
                 w->free_gpu = w->gpu;
+                worker_cache_clear(w);
                 dead_ids[dead_count] = w->id;
                 dead_socks[dead_count] = w->sock;
                 if (w->sock) worker_sock_retain(w->sock);
@@ -1643,8 +1808,24 @@ static int cmp_victim_desc(const void *pa, const void *pb) {
     return (b->job_id > a->job_id) - (b->job_id < a->job_id);
 }
 
+static int worker_job_cached(const Worker *w, const Job *job) {
+    if (!job || job->is_path_cmd || job->bin_hash[0] == '\0') return 0;
+    return worker_has_hash(w, job->bin_hash);
+}
+
 static int choose_worker(const Worker *a, const Worker *b, const Job *job) {
-    (void)job;
+    int a_idle = (a->jobs == 0);
+    int b_idle = (b->jobs == 0);
+    if (a_idle != b_idle) {
+        return !a_idle;
+    }
+
+    int a_cached = worker_job_cached(a, job);
+    int b_cached = worker_job_cached(b, job);
+    if (a_cached != b_cached) {
+        return !a_cached;
+    }
+
     if (fabs(a->cpu_load - b->cpu_load) < 1e-6) {
         return !(a->jobs < b->jobs);
     }
@@ -1653,11 +1834,28 @@ static int choose_worker(const Worker *a, const Worker *b, const Job *job) {
 
 static void format_worker_choice_reason(const Worker *chosen, const Worker *second,
                                         const Job *job, char *buf, size_t cap) {
-    (void)job;
     if (!second) {
         snprintf(buf, cap, "only qualifying worker: CPU %.1f%%, jobs %d",
                  chosen->cpu_load, chosen->jobs);
-    } else if (fabs(chosen->cpu_load - second->cpu_load) < 1e-6) {
+        return;
+    }
+
+    int c_idle = (chosen->jobs == 0);
+    int s_idle = (second->jobs == 0);
+    if (c_idle != s_idle) {
+        snprintf(buf, cap, "chosen over %d: idle vs busy", second->id);
+        return;
+    }
+
+    int c_cached = worker_job_cached(chosen, job);
+    int s_cached = worker_job_cached(second, job);
+    if (c_cached != s_cached) {
+        snprintf(buf, cap, "chosen over %d: binary cached vs not cached, both %s",
+                 second->id, c_idle ? "idle" : "busy");
+        return;
+    }
+
+    if (fabs(chosen->cpu_load - second->cpu_load) < 1e-6) {
         snprintf(buf, cap, "chosen over %d: CPU %.1f%% vs %.1f%%, jobs %d vs %d",
                  second->id, chosen->cpu_load, second->cpu_load, chosen->jobs, second->jobs);
     } else {
@@ -2090,7 +2288,7 @@ void run_schedule_pass(void) {
         }
         log_line("SCHEDULER", "Job %d QUEUED -> RUNNING (Worker %d)",
                  pd->dispatch.job_id, pd->worker_id);
-        send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch, pd->victims, pd->victim_count);
+        send_job_to_worker(pd->ws, pd->worker_id, pd->dispatch, pd->victims, pd->victim_count, 0, 1);
         free(pd->victims);
     }
     free(dispatches);
@@ -2114,6 +2312,7 @@ void worker_send_failure(int worker_id, JobDispatch job) {
                 w->free_cores = w->cores;
                 w->free_ram = w->ram;
                 w->free_gpu = w->gpu;
+                worker_cache_clear(w);
                 ws = w->sock;
                 if (ws) worker_sock_retain(ws);
                 became_dead = 1;
@@ -2131,18 +2330,32 @@ void worker_send_failure(int worker_id, JobDispatch job) {
 }
 
 void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
-                        const PreemptedVictim *victims, size_t victim_count) {
-    FILE* fp = NULL;
+                        const PreemptedVictim *victims, size_t victim_count,
+                        int force_send, int notify_running) {
+    int use_cache = (!job.is_path_cmd && job.bin_hash[0] != '\0');
+    int already_cached = (use_cache && !force_send) ? worker_has_hash_by_id(worker_id, job.bin_hash) : 0;
+
+    FILE *fp = NULL;
     size_t file_size = 0;
-    struct stat st;
-    if (strchr(job.bin, '/') != NULL && stat(job.bin, &st) == 0 && S_ISREG(st.st_mode)) {
-        fp = fopen(job.bin, "rb");
-        if (fp != NULL) {
-            file_size = (size_t)st.st_size;
+    if (use_cache && !already_cached) {
+        struct stat st;
+        if (stat(job.bin, &st) == 0 && S_ISREG(st.st_mode)) {
+            fp = fopen(job.bin, "rb");
+            if (fp != NULL) {
+                file_size = (size_t)st.st_size;
+            }
+        }
+        if (!fp) {
+            use_cache = 0;
+            file_size = 0;
         }
     }
+
     int failed = 0;
     int aborted = 0;
+    int sent_full_cached = 0;
+    int sent_cache_hit = 0;
+
     pthread_mutex_lock(&ws->mut);
     if (ws->closed || ws->fd < 0) {
         failed = 1;
@@ -2157,23 +2370,46 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
         if (!failed) {
             if (!job_table_is_dispatch_active(job.job_id, worker_id, job.attempt)) {
                 aborted = 1;
-            } else if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s %zu",
-                                job.job_id, job.bin, job.cores, job.ram,
-                                job.time, job.gpu, job.user, file_size) < 0) {
-                shutdown(ws->fd, SHUT_RDWR);
-                failed = 1;
-            } else if (fp != NULL && file_size > 0) {
-                char chunk[MSG_MAX_LEN];
-                size_t rem = file_size;
-                while (rem > 0) {
-                    size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
-                    size_t got = fread(chunk, 1, to_read, fp);
-                    if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
+            } else if (use_cache) {
+                if (already_cached) {
+                    if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s 0",
+                                 job.job_id, job.bin, job.cores, job.ram,
+                                 job.time, job.gpu, job.user, job.bin_hash) < 0) {
                         shutdown(ws->fd, SHUT_RDWR);
                         failed = 1;
-                        break;
+                    } else {
+                        sent_cache_hit = 1;
                     }
-                    rem -= got;
+                } else {
+                    if (send_msg(ws->fd, "JOB_CACHED %d %s %d %d %d %d %s %s %zu",
+                                 job.job_id, job.bin, job.cores, job.ram,
+                                 job.time, job.gpu, job.user, job.bin_hash, file_size) < 0) {
+                        shutdown(ws->fd, SHUT_RDWR);
+                        failed = 1;
+                    } else if (fp != NULL && file_size > 0) {
+                        char chunk[MSG_MAX_LEN];
+                        size_t rem = file_size;
+                        while (rem > 0) {
+                            size_t to_read = rem < sizeof(chunk) ? rem : sizeof(chunk);
+                            size_t got = fread(chunk, 1, to_read, fp);
+                            if (got == 0 || send_bytes(ws->fd, chunk, got) < 0) {
+                                shutdown(ws->fd, SHUT_RDWR);
+                                failed = 1;
+                                break;
+                            }
+                            rem -= got;
+                        }
+                    }
+                    if (!failed) {
+                        sent_full_cached = 1;
+                    }
+                }
+            } else {
+                if (send_msg(ws->fd, "JOB %d %s %d %d %d %d %s 0",
+                             job.job_id, job.bin, job.cores, job.ram,
+                             job.time, job.gpu, job.user) < 0) {
+                    shutdown(ws->fd, SHUT_RDWR);
+                    failed = 1;
                 }
             }
         }
@@ -2196,8 +2432,16 @@ void send_job_to_worker(WorkerSock *ws, int worker_id, JobDispatch job,
         worker_send_failure(worker_id, job);
         release_preemption_holds(job.job_id);
     } else {
+        if (sent_full_cached) {
+            worker_cache_add_by_id(worker_id, job.bin_hash);
+            log_line("SCHEDULER", "Job %d: sent %s (%zu bytes, sha256 %.8s...) -> Worker %d",
+                     job.job_id, job.bin, file_size, job.bin_hash, worker_id);
+        } else if (sent_cache_hit) {
+            log_line("SCHEDULER", "Job %d: %s already cached (sha256 %.8s...) on Worker %d, not sending",
+                     job.job_id, job.bin, job.bin_hash, worker_id);
+        }
         release_preemption_holds(job.job_id);
-        if (job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
+        if (notify_running && job_table_should_notify_running(job.job_id, worker_id, job.attempt)) {
             if (job.attempt > 1) {
                 send_to_user(job.user, "EVENT Job %d (attempt %d) RUNNING on Worker %d.",
                              job.job_id, job.attempt, worker_id);
