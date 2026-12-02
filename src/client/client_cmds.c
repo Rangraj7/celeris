@@ -143,11 +143,11 @@ static void _handle_nodes(ClientContext *ctx) {
     pthread_mutex_lock(&ctx->proto_mut);
     bool is_nodes = ctx->reply_is_nodes;
     int count = ctx->nodes_received;
-    char fallback_reply[MSG_MAX_LEN];
+    char fallback_reply[sizeof(ctx->reply_line)];
     snprintf(fallback_reply, sizeof(fallback_reply), "%s", ctx->reply_line);
-    char rows[CLIENT_MAX_NODES_ROWS][MSG_MAX_LEN];
+    char rows[CLIENT_MAX_NODES_ROWS][sizeof(ctx->nodes_lines[0])];
     for (int i = 0; i < count; i++) {
-        snprintf(rows[i], MSG_MAX_LEN, "%s", ctx->nodes_lines[i]);
+        snprintf(rows[i], sizeof(rows[i]), "%s", ctx->nodes_lines[i]);
     }
     pthread_mutex_unlock(&ctx->proto_mut);
 
@@ -183,10 +183,10 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
         return;
     }
 
-    char wire[MSG_MAX_LEN];
+    char wire[sizeof(req.bin) + 128];
     int n = snprintf(wire, sizeof(wire), "SUBMIT %s %d %d %d %d %d",
                      req.bin, req.cores, req.ram, req.time, req.prio, req.gpu);
-    if (n < 0 || (size_t)n >= sizeof(wire)) {
+    if (n < 0 || (size_t)n >= sizeof(wire) || (size_t)n >= MSG_MAX_LEN) {
         printf("[Client] Submit command too long.\n");
         fflush(stdout);
         return;
@@ -199,7 +199,7 @@ static void _handle_submit(ClientContext *ctx, int argc, char **argv) {
     }
 
     pthread_mutex_lock(&ctx->proto_mut);
-    char reply[MSG_MAX_LEN];
+    char reply[sizeof(ctx->reply_line)];
     snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
@@ -280,7 +280,7 @@ static void _handle_status(ClientContext *ctx, int argc, char **argv) {
     }
 
     pthread_mutex_lock(&ctx->proto_mut);
-    char reply[MSG_MAX_LEN];
+    char reply[sizeof(ctx->reply_line)];
     snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
@@ -306,7 +306,7 @@ static int _fetch_logs_once(ClientContext *ctx, int job_id, bool *out_is_error,
     char *data = ctx->logs_data;
     ctx->logs_data = NULL;
     ctx->logs_nbytes = 0;
-    char reply_line[MSG_MAX_LEN];
+    char reply_line[sizeof(ctx->reply_line)];
     snprintf(reply_line, sizeof(reply_line), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
@@ -336,7 +336,7 @@ static bool _job_is_terminal(ClientContext *ctx, int job_id, char *out_state, si
     }
 
     pthread_mutex_lock(&ctx->proto_mut);
-    char reply[MSG_MAX_LEN];
+    char reply[sizeof(ctx->reply_line)];
     snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
@@ -419,7 +419,7 @@ static void _handle_logs(ClientContext *ctx, int argc, char **argv) {
     }
 
     bool is_err = false;
-    char err_msg[MSG_MAX_LEN];
+    char err_msg[sizeof(ctx->reply_line) + 64];
     char *chunk = NULL;
     size_t chunk_len = 0;
 
@@ -507,7 +507,7 @@ static void _handle_cancel(ClientContext *ctx, int argc, char **argv) {
     }
 
     pthread_mutex_lock(&ctx->proto_mut);
-    char reply[MSG_MAX_LEN];
+    char reply[sizeof(ctx->reply_line)];
     snprintf(reply, sizeof(reply), "%s", ctx->reply_line);
     pthread_mutex_unlock(&ctx->proto_mut);
 
