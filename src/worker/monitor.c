@@ -132,18 +132,21 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
         snprintf(reason, capacity, "Memory limit exceeded (%dMB limit)", job->ram_mb);
         return;
     }
-
     if (job->timed_out || (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU)) {
         snprintf(reason, capacity, "Wall-clock timeout exceeded (%ds limit)", job->time_limit_sec);
         return;
     }
-
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
         if (code == 127) {
             snprintf(reason, capacity, "Exited with code 127 (command not found or exec failed)");
-        } else if (code != 0) {
-            snprintf(reason, capacity, "Exited with code %d", code);
+                } else if (code != 0) {
+            char detail[112];
+            if (read_job_error(job,detail,sizeof(detail))) {
+                snprintf(reason,capacity,"Exited with code %d; program output: %s",code,detail);
+            } else {
+                snprintf(reason,capacity,"Exited with code %d",code);
+            }
         }
 
         //An empty reason means successful completion.
@@ -183,6 +186,27 @@ void get_job_diagnosis(const ActiveJob *job, int status, char *reason, size_t ca
         return;
     }
     snprintf(reason, capacity, "Unknown termination status");
+}
+
+//Read the last few output bytes without changing the file offset.
+int read_job_error(const ActiveJob *job, char *text, size_t capacity) {
+    struct stat info;
+    if (capacity<2 || fstat(job->output_fd,&info)!=0 || info.st_size<=0) return 0;
+    size_t amount=capacity-1;
+    if (info.st_size<(off_t)amount) amount=(size_t)info.st_size;
+    off_t offset=info.st_size-(off_t)amount;
+    ssize_t count;
+    do {
+        count=pread(job->output_fd,text,amount,offset);
+    } while (count<0 && errno==EINTR);
+    if (count<=0) return 0;
+    //Keep the diagnosis on one line.
+    for (ssize_t i=0; i<count; i++) {
+        if (text[i]<' ' || text[i]>'~') text[i]=' ';
+    }
+    while (count>0 && text[count-1]==' ') count--;
+    text[count]='\0';
+    return count>0;
 }
 
 void *monitor_jobs_loop(void *arg) {
