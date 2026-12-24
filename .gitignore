@@ -1,1 +1,16 @@
+# Build artifacts
 build/
+cache/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+
+# System files
+.DS_Store
+
+# Debugging and logs
+*.log
+core
+core.*

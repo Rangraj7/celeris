@@ -1,12 +1,17 @@
 # Celeris
 
-Celeris is a distributed job scheduler for Linux, written in C11. Submit jobs from the command line, stream their output and move checkpointed jobs between workers.
+[![Integration Tests](https://github.com/Rangraj7/celeris/actions/workflows/tests.yml/badge.svg)](https://github.com/Rangraj7/celeris/actions/workflows/tests.yml)
+
+Celeris is a distributed job scheduler built in C11 for Linux.
+It distributes workloads across worker nodes based on resource availability and supports priority scheduling, job preemption, executable caching, real-time log streaming and checkpoint-based migration.
 
 ## Architecture
 
 ![Celeris System Architecture](docs/celeris-architecture.svg)
 
 The scheduler matches each job’s resource requests to an available worker. During migration, the job keeps its ID while a new process resumes on another worker. The program must save and reload its own state.
+
+[Communication protocol](docs/common-interface.md)
 
 ## Quick start
 
@@ -41,6 +46,17 @@ submit uname -cores 1 -ram 64 -time 10 -prio 1
 Once the job finishes, run `logs 1` to see `Linux`. Replace `1` with the job ID returned by `submit`.
 
 Workers execute programs directly on the host. Run Celeris only in a trusted environment.
+
+## Testing
+
+The integration suite verifies job execution, scheduling policies,
+resource limits, executable caching and checkpoint migration.
+
+```bash
+python3 tests/test_cluster.py
+```
+
+Tests run automatically on pushes to main and pull requests.
 
 ## Contributors
 
